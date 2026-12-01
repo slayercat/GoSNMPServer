@@ -25,8 +25,9 @@ func (suite *TrapTests) SetupTest() {
 }
 
 func (suite *TrapTests) TestTraps() {
-	var trapDataReceived gosnmp.SnmpPDU
-	var waiterReadyToWork = make(chan int, 1)
+	// The OnTrap callback hands each trap to the test through this channel,
+	// so the test never reads a value the server goroutine is writing.
+	var trapReceived = make(chan gosnmp.SnmpPDU, 1)
 	master := MasterAgent{
 		Logger: suite.Logger,
 		SecurityConfig: SecurityConfig{
@@ -52,14 +53,13 @@ func (suite *TrapTests) TestTraps() {
 						Type: gosnmp.OctetString,
 						OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
 
-							trapDataReceived = trapdata
 							dataret = nil
 							err = nil
 							if isInform {
 								//return something
 								dataret = Asn1OctetStringWrap("testInformReturn")
 							}
-							waiterReadyToWork <- 1
+							trapReceived <- trapdata
 							return
 						},
 						Document: "Trap",
@@ -89,8 +89,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "1.2.3.13", data)
 	})
 	suite.Run("Trapv1OctetString", func() {
@@ -100,8 +99,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "v1Test", data)
 	})
 	suite.Run("Inform", func() {
@@ -111,8 +109,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "inform", data)
 		assert.Equal(suite.T(), "", string(result))
 	})
@@ -127,8 +124,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "1.2.3.13", data)
 	})
 	suite.Run("Trap V3", func() {
@@ -171,8 +167,7 @@ func (suite *TrapTests) TestTraps() {
 		if _, err := client.SendTrap(trap); err != nil {
 			panic(err)
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), ".1.3.6.1.6.3.1.1.5.1", data)
 	})
 	shandle.Shutdown()
