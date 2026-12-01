@@ -55,10 +55,13 @@ func (udp *UDPListener) NextSnmp() ([]byte, IReplyer, error) {
 	return msg[:counts], &UDPReplyer{udpAddr, udp.conn}, nil
 }
 
+// Shutdown closes the connection, which may be called while another goroutine
+// is in NextSnmp: a read in progress, or the next one, then fails with a
+// *net.OpError, which ServeForever takes as the signal to return. conn is
+// left set, so NextSnmp never sees it change under it.
 func (udp *UDPListener) Shutdown() {
 	if udp.conn != nil {
 		udp.conn.Close()
-		udp.conn = nil
 	}
 }
 
