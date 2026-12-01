@@ -232,6 +232,7 @@ func (suite *ServerTests) TestErrors() {
 		})
 	})
 	shandle.Shutdown()
+	<-stopWaitChain
 }
 
 func (suite *ServerTests) TestGetSetOids() {

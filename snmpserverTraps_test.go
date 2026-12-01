@@ -176,6 +176,7 @@ func (suite *TrapTests) TestTraps() {
 		assert.Equal(suite.T(), ".1.3.6.1.6.3.1.1.5.1", data)
 	})
 	shandle.Shutdown()
+	<-stopWaitChain
 }
 
 func (suite *TrapTests) TestErrorTraps() {
@@ -296,6 +297,7 @@ func (suite *TrapTests) TestErrorTraps() {
 		master.SubAgents[0].UserErrorMarkPacket = false
 	})
 	shandle.Shutdown()
+	<-stopWaitChain
 }
 
 func TestTrapTestsSuite(t *testing.T) {
