@@ -81,7 +81,8 @@ func runServer(c *cli.Context) error {
 
 
 	logger.Infof("V3 Users:")
-	for _, val := range master.SecurityConfig.Users {
+	for i := range master.SecurityConfig.Users {
+		val := &master.SecurityConfig.Users[i]
 		logger.Infof(
 			"\tUserName:%v\n\t -- AuthenticationProtocol:%v\n\t -- PrivacyProtocol:%v\n\t -- AuthenticationPassphrase:%v\n\t -- PrivacyPassphrase:%v",
 			val.UserName,
