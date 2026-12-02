@@ -84,12 +84,10 @@ func runServer(c *cli.Context) error {
 	for i := range master.SecurityConfig.Users {
 		val := &master.SecurityConfig.Users[i]
 		logger.Infof(
-			"\tUserName:%v\n\t -- AuthenticationProtocol:%v\n\t -- PrivacyProtocol:%v\n\t -- AuthenticationPassphrase:%v\n\t -- PrivacyPassphrase:%v",
+			"\tUserName:%v\n\t -- AuthenticationProtocol:%v\n\t -- PrivacyProtocol:%v",
 			val.UserName,
 			val.AuthenticationProtocol,
 			val.PrivacyProtocol,
-			val.AuthenticationPassphrase,
-			val.PrivacyPassphrase,
 		)
 	}
 	server := GoSNMPServer.NewSNMPServer(master)
