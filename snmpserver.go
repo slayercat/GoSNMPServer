@@ -1,17 +1,32 @@
 package GoSNMPServer
 
-import "net"
-import "github.com/pkg/errors"
-import "reflect"
+import (
+	"net"
+	"reflect"
+	"sync"
+	"sync/atomic"
+
+	"github.com/pkg/errors"
+)
+
+// The sign bit closes admission. The remaining bits count requests from
+// dispatch through the final reply, excluding goroutines waiting for a packet.
+const requestsClosing int32 = -1 << 31
+
+var errServerClosing = errors.New("server is shutting down")
 
 type SNMPServer struct {
 	wconnStream ISnmpServerListener
 	master      MasterAgent
 	logger      ILogger
+
+	requestState int32
+	drained      chan struct{}
+	shutdownOnce sync.Once
 }
 
 func NewSNMPServer(master MasterAgent) *SNMPServer {
-	ret := new(SNMPServer)
+	ret := &SNMPServer{drained: make(chan struct{})}
 	if err := master.ReadyForWork(); err != nil {
 		panic(err)
 	}
@@ -38,10 +53,37 @@ func (server *SNMPServer) Address() net.Addr {
 	return server.wconnStream.Address()
 }
 
+// Shutdown stops admitting requests, waits for active handlers and their replies,
+// then closes the listener. A handler initiating shutdown must call it from a
+// separate goroutine so that the handler itself can return.
 func (server *SNMPServer) Shutdown() {
 	server.logger.Infof("Shutdown server")
-	if server.wconnStream != nil {
+	if server.wconnStream == nil {
+		return
+	}
+	server.shutdownOnce.Do(func() {
+		if atomic.AddInt32(&server.requestState, requestsClosing) != requestsClosing {
+			<-server.drained
+		}
 		server.wconnStream.Shutdown()
+	})
+}
+
+func (server *SNMPServer) beginRequest() bool {
+	for {
+		state := atomic.LoadInt32(&server.requestState)
+		if state < 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&server.requestState, state, state+1) {
+			return true
+		}
+	}
+}
+
+func (server *SNMPServer) endRequest() {
+	if atomic.AddInt32(&server.requestState, -1) == requestsClosing {
+		close(server.drained)
 	}
 }
 
@@ -53,6 +95,9 @@ func (server *SNMPServer) ServeForever() error {
 	for {
 		err := server.ServeNextRequest()
 		if err != nil {
+			if err == errServerClosing {
+				return nil
+			}
 			var opError *net.OpError
 			if errors.As(err, &opError) {
 				server.logger.Debugf("ServeForever: break because of serveNextRequest error %v", opError)
@@ -82,6 +127,11 @@ func (server *SNMPServer) ServeNextRequest() (err error) {
 	if err != nil {
 		return err
 	}
+	if !server.beginRequest() {
+		replyer.Shutdown()
+		return errServerClosing
+	}
+	defer server.endRequest()
 	result, err := server.master.ResponseForBuffer(bytePDU)
 	if err != nil {
 		v := "with"
