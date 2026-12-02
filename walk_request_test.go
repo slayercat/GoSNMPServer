@@ -44,7 +44,16 @@ func TestWalkRequestBoundaries(t *testing.T) {
 	} {
 		response, err := agent.Serve(packet)
 		require.NoError(t, err)
-		require.Equal(t, gosnmp.NoAccess, response.Error)
-		require.Equal(t, uint8(2), response.ErrorIndex)
+		if packet.PDUType == gosnmp.GetNextRequest {
+			require.Equal(t, gosnmp.NoAccess, response.Error)
+			require.Equal(t, uint8(2), response.ErrorIndex)
+		} else {
+			require.Equal(t, gosnmp.NoError, response.Error)
+			require.Equal(t, uint8(0), response.ErrorIndex)
+			require.Equal(t, []gosnmp.SnmpPDU{
+				{Name: ".1.3", Type: gosnmp.EndOfMibView},
+				{Name: ".0.1.0", Type: gosnmp.EndOfMibView},
+			}, response.Variables)
+		}
 	}
 }

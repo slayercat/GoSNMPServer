@@ -246,6 +246,7 @@ func (t *MasterAgent) marshalPkt(request, pkt *gosnmp.SnmpPacket, err error) ([]
 		limit := t.bulkResponseLimit(request)
 		if pkt.Version == gosnmp.Version3 {
 			pkt.MsgMaxSize = udpReceiveBytes
+			pkt.MsgFlags &^= gosnmp.Reportable
 		}
 		return t.marshalBulkResponse(pkt, limit)
 	}

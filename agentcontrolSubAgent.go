@@ -150,7 +150,7 @@ func (t *SubAgent) getForPDUValueControlResult(item *PDUValueControlItem,
 		// panic in onset
 		if err := recover(); err != nil {
 			pdu = t.getPDUOctetString(item.OID, fmt.Sprintf("ERROR: %+v", err))
-			if t.UserErrorMarkPacket {
+			if t.UserErrorMarkPacket || i.PDUType == gosnmp.GetBulkRequest {
 				errret = gosnmp.GenErr
 			}
 			return
@@ -158,7 +158,7 @@ func (t *SubAgent) getForPDUValueControlResult(item *PDUValueControlItem,
 	}()
 	valtoRet, err := item.OnGet()
 	if err != nil {
-		if t.UserErrorMarkPacket {
+		if t.UserErrorMarkPacket || i.PDUType == gosnmp.GetBulkRequest {
 			errret = gosnmp.GenErr
 		} else {
 			errret = gosnmp.NoError
@@ -290,16 +290,19 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 	ret.Variables = []gosnmp.SnmpPDU{}
 	remaining := t.master.bulkResponseLimit(i)
 	appendNext := func(name string, index int) bool {
-		item := t.getNextWalkable(name)
 		v := t.getPDUEndOfMibView(name)
-		if item != nil {
-			var status gosnmp.SNMPError
-			v, status = t.getForPDUValueControlResult(item, i)
+		for item := t.getNextWalkable(name); item != nil; item = t.getNextWalkable(item.OID) {
+			value, status := t.getForPDUValueControlResult(item, i)
+			if status == gosnmp.NoAccess {
+				continue // Look for the next OID accessible to this request.
+			}
 			if status != gosnmp.NoError {
-				ret.Error, ret.ErrorIndex = status, uint8(index + 1)
+				ret.Error, ret.ErrorIndex = gosnmp.GenErr, uint8(index + 1)
 				ret.Variables = i.Variables
 				return false
 			}
+			v = value
+			break
 		}
 		remaining -= minBindingBytes(v)
 		if remaining < 0 {

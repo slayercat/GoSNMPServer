@@ -52,7 +52,7 @@ func TestBulkResponseSize(t *testing.T) {
 	user.AuthoritativeEngineID = string(master.SecurityConfig.AuthoritativeEngineID.Marshal())
 	GenKeys(user)
 	packet := gosnmp.SnmpPacket{
-		Version: gosnmp.Version3, MsgFlags: gosnmp.AuthPriv, SecurityModel: gosnmp.UserSecurityModel,
+		Version: gosnmp.Version3, MsgFlags: gosnmp.AuthPriv | gosnmp.Reportable, SecurityModel: gosnmp.UserSecurityModel,
 		SecurityParameters: user, ContextName: "public", MsgID: 2, MsgMaxSize: 484,
 		RequestID: 11, PDUType: gosnmp.GetBulkRequest, MaxRepetitions: 12,
 		Variables: []gosnmp.SnmpPDU{{Name: base, Type: gosnmp.Null}},
@@ -94,6 +94,7 @@ func TestBulkResponseSize(t *testing.T) {
 			require.Len(t, reply.Variables, tc.wantBindings)
 			if packet.Version == gosnmp.Version3 {
 				require.Equal(t, uint32(udpReceiveBytes), reply.MsgMaxSize)
+				require.Equal(t, gosnmp.AuthPriv, reply.MsgFlags)
 			}
 			require.Less(t, atomic.LoadInt32(&reads), int32(packet.MaxRepetitions))
 		})
@@ -142,4 +143,63 @@ func TestBulkKeepsColumnOrderAtEndOfMIB(t *testing.T) {
 		{Name: "1.2.2", Type: gosnmp.EndOfMibView}, {Name: "1.2.2", Type: gosnmp.Integer, Value: 7},
 		{Name: "1.2.2", Type: gosnmp.EndOfMibView}, {Name: "1.2.2", Type: gosnmp.EndOfMibView},
 	}, reply.Variables)
+}
+
+func TestBulkProcessingErrorPreservesRequest(t *testing.T) {
+	agent := &SubAgent{Logger: NewDiscardLogger(), OIDs: []*PDUValueControlItem{{
+		OID: "1.2.2", Type: gosnmp.Integer, OnGet: func() (interface{}, error) {
+			return nil, fmt.Errorf("reading unavailable")
+		},
+	}}}
+	require.NoError(t, agent.SyncConfig())
+	request := &gosnmp.SnmpPacket{
+		Version: gosnmp.Version2c, PDUType: gosnmp.GetBulkRequest, RequestID: 19,
+		Variables:    []gosnmp.SnmpPDU{{Name: "1.3", Type: gosnmp.Null}, {Name: "1.2.1", Type: gosnmp.Null}},
+		NonRepeaters: 1, MaxRepetitions: 1,
+	}
+	reply, err := agent.Serve(request)
+	require.NoError(t, err)
+	require.Equal(t, gosnmp.GenErr, reply.Error)
+	require.Equal(t, uint8(2), reply.ErrorIndex)
+	require.Equal(t, request.RequestID, reply.RequestID)
+	require.Equal(t, request.Variables, reply.Variables)
+
+	encoded, err := reply.MarshalMsg()
+	require.NoError(t, err)
+	master := &MasterAgent{}
+	wire, err := master.marshalBulkResponse(reply, len(encoded)-1)
+	require.NoError(t, err)
+	require.Nil(t, wire)
+	require.Equal(t, uint32(1), master.priv.bulkSilentDrops)
+}
+
+func TestBulkTruncatesWithinRepetition(t *testing.T) {
+	const base = ".1.3.6.1.4.1.9999"
+	agent := &SubAgent{CommunityIDs: []string{"public"}}
+	for i := 1; i <= 8; i++ {
+		agent.OIDs = append(agent.OIDs, &PDUValueControlItem{
+			OID: fmt.Sprintf("%s.%d", base, i), Type: gosnmp.OctetString,
+			OnGet: func() (interface{}, error) { return strings.Repeat("x", 100), nil },
+		})
+	}
+	master := MasterAgent{MaxBulkResponseBytes: 500, SubAgents: []*SubAgent{agent}}
+	require.NoError(t, master.ReadyForWork())
+	request := gosnmp.SnmpPacket{
+		Version: gosnmp.Version2c, Community: "public", RequestID: 31, PDUType: gosnmp.GetBulkRequest,
+		NonRepeaters: 1, MaxRepetitions: 3, Variables: []gosnmp.SnmpPDU{
+			{Name: base, Type: gosnmp.Null}, {Name: base + ".1", Type: gosnmp.Null}, {Name: base + ".4", Type: gosnmp.Null},
+		},
+	}
+	wire, err := request.MarshalMsg()
+	require.NoError(t, err)
+	wire, err = master.ResponseForBuffer(wire)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(wire), master.MaxBulkResponseBytes)
+	reply, err := new(gosnmp.GoSNMP).SnmpDecodePacket(wire)
+	require.NoError(t, err)
+	var names []string
+	for _, v := range reply.Variables {
+		names = append(names, v.Name)
+	}
+	require.Equal(t, []string{base + ".1", base + ".2", base + ".5", base + ".3"}, names)
 }
