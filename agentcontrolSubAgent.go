@@ -10,9 +10,9 @@ import (
 )
 
 type SubAgent struct {
-	// ContextName selects from SNMPV3 ContextName or SNMPV1/V2c community for switch from SubAgent...
-	//             set to nil means all requests will gets here(of default)
-
+	// CommunityIDs lists the SNMPv3 contexts or SNMPv1/v2c communities served
+	// by this sub-agent. An empty list designates the default sub-agent for
+	// the empty SNMPv3 context. With NoSecurity, all requests use the default.
 	CommunityIDs []string
 
 	// OIDs for Read/Write actions

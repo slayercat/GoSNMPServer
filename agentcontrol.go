@@ -155,6 +155,10 @@ func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
 			return nil, errors.WithMessagef(ErrUnsupportedPacketData, "GoSNMP Returns %v", decodeError)
 		}
 		username := t.getUserNameFromRequest(request)
+		// An empty USM user is used for engine discovery, handled above.
+		if username == "" && !t.SecurityConfig.NoSecurity {
+			return nil, errors.WithStack(ErrNoPermission)
+		}
 		usm, err := t.getUsmSecurityParametersFromUser(username)
 		if err != nil {
 			return nil, err
@@ -276,9 +280,7 @@ func (t *MasterAgent) fillErrorPkt(err error, io *gosnmp.SnmpPacket) error {
 }
 
 func (t *MasterAgent) ResponseForPkt(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	// Find for which SubAgent
-	community := getPktContextOrCommunity(i)
-	subAgent := t.findForSubAgent(community)
+	subAgent := t.findForSubAgent(i)
 	if subAgent == nil {
 		return i, errors.WithStack(ErrNoSNMPInstance)
 	}
@@ -315,15 +317,14 @@ func (t *MasterAgent) SyncConfig() error {
 	return nil
 }
 
-func (t *MasterAgent) findForSubAgent(community string) *SubAgent {
-	if val, ok := t.priv.communityToSubAgent[community]; ok {
-		return val
-	} else {
-		if t.SecurityConfig.NoSecurity {
-			return t.priv.defaultSubAgent
-		}
-		return nil
-	} 
+func (t *MasterAgent) findForSubAgent(packet *gosnmp.SnmpPacket) *SubAgent {
+	if subAgent, ok := t.priv.communityToSubAgent[getPktContextOrCommunity(packet)]; ok {
+		return subAgent
+	}
+	if t.SecurityConfig.NoSecurity || (packet.Version == gosnmp.Version3 && packet.ContextName == "") {
+		return t.priv.defaultSubAgent
+	}
+	return nil
 }
 
 func DefaultAuthoritativeEngineID() SNMPEngineID {
