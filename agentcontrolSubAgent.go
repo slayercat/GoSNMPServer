@@ -285,71 +285,56 @@ func (t *SubAgent) serveTrap(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 }
 
 func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
+	ret := copySnmpPacket(i)
 	ret.PDUType = gosnmp.GetResponse
 	ret.Variables = []gosnmp.SnmpPDU{}
-	vc := len(i.Variables)
-	nonRepeaters := int(i.NonRepeaters)
-	if nonRepeaters > vc {
-		nonRepeaters = vc
-	}
-	t.Logger.Debugf("serveGetBulkRequest (vars=%d, non-repeaters=%d, max-repetitions=%d", vc, i.NonRepeaters, i.MaxRepetitions)
-
-	// handle Non-Repeaters
-	t.Logger.Debugf("handle non-repeaters (%d)", nonRepeaters)
-	for j := 0; j < nonRepeaters; j++ {
-		queryForOid := i.Variables[j].Name
-		// RFC 3416 §4.2.3: a non-repeater is answered like a GETNEXT.
-		item := t.getNextWalkable(queryForOid)
-		t.Logger.Debugf("(non-repeater) query_for_oid=%v item=%+v ", queryForOid, item)
-		if item == nil {
-			ret.Variables = append(ret.Variables, t.getPDUEndOfMibView(queryForOid))
-			continue
-		}
-
-		ctl, snmperr := t.getForPDUValueControlResult(item, i)
-		if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
-			ret.Error = snmperr
-			ret.ErrorIndex = uint8(j + 1)
-		}
-		ret.Variables = append(ret.Variables, ctl)
-	}
-
-	if nonRepeaters == vc {
-		return &ret, nil
-	}
-
-	t.Logger.Debugf("handle remaining (%d, max-repetitions=%d)", vc-nonRepeaters, i.MaxRepetitions)
-	eomv := make(map[string]struct{})
-	lastItem := &PDUValueControlItem{OID: i.Variables[0].Name}
-	for j := uint32(0); j < i.MaxRepetitions; j++ { // loop through repetitions
-		for k := nonRepeaters; k < vc; k++ { // loop through "repeaters"
-			queryForOid := i.Variables[k].Name
-			item, before := t.getForPDUValueControl(queryForOid)
-			if !before {
-				item = t.NextPDU(item, 0)
-			} else {
-				before = false
+	remaining := t.master.bulkResponseLimit(i)
+	appendNext := func(name string, index int) bool {
+		item := t.getNextWalkable(name)
+		v := t.getPDUEndOfMibView(name)
+		if item != nil {
+			var status gosnmp.SNMPError
+			v, status = t.getForPDUValueControlResult(item, i)
+			if status != gosnmp.NoError {
+				ret.Error, ret.ErrorIndex = status, uint8(index + 1)
+				ret.Variables = i.Variables
+				return false
 			}
+		}
+		remaining -= minBindingBytes(v)
+		if remaining < 0 {
+			return false
+		}
+		ret.Variables = append(ret.Variables, v)
+		return true
+	}
 
-			if j > 0 {
-				item = t.NextPDU(item, int(j)-1)
+	n := int(i.NonRepeaters)
+	if n > len(i.Variables) {
+		n = len(i.Variables)
+	}
+	for k, v := range i.Variables[:n] {
+		if !appendNext(v.Name, k) {
+			return &ret, nil
+		}
+	}
+	repeaters := len(i.Variables) - n
+	for row := uint32(0); repeaters > 0 && row < i.MaxRepetitions; row++ {
+		allEnded := true
+		for k := n; k < len(i.Variables); k++ {
+			name := i.Variables[k].Name
+			if row > 0 {
+				name = ret.Variables[len(ret.Variables)-repeaters].Name
 			}
-
-			if item == nil {
-				if _, found := eomv[queryForOid]; !found {
-					ret.Variables = append(ret.Variables, t.getPDUEndOfMibView(lastItem.OID))
-					eomv[queryForOid] = struct{}{}
-				}
+			if !appendNext(name, k) {
 				return &ret, nil
 			}
-			ctl, snmperr := t.getForPDUValueControlResult(item, i)
-			if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
-				ret.Error = snmperr
-				ret.ErrorIndex = uint8(k + 1)
+			if ret.Variables[len(ret.Variables)-1].Type != gosnmp.EndOfMibView {
+				allEnded = false
 			}
-			lastItem = item
-			ret.Variables = append(ret.Variables, ctl)
+		}
+		if allEnded {
+			break
 		}
 	}
 

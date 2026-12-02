@@ -15,6 +15,8 @@ type IReplyer interface {
 	Shutdown()
 }
 
+const udpReceiveBytes = 4096
+
 type UDPListener struct {
 	conn   *net.UDPConn
 	logger ILogger
@@ -43,7 +45,7 @@ func (udp *UDPListener) Address() net.Addr {
 }
 
 func (udp *UDPListener) NextSnmp() ([]byte, IReplyer, error) {
-	var msg [4096]byte
+	var msg [udpReceiveBytes]byte
 	if udp.conn == nil {
 		return nil, nil, errors.New("Connection Not Listen")
 	}
