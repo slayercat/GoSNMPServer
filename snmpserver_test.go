@@ -166,6 +166,17 @@ func (suite *ServerTests) TestErrors() {
 		lines := bytes.Split(bytes.TrimSpace(result), []byte("iso"))
 		assert.Equalf(suite.T(), 4+2, len(lines), "data snmpwalk gets: \n%v", string(result))
 	})
+	suite.Run("SNMPBulkGetNonRepeaterSkipsNonWalkable", func() {
+		// A non-repeater is answered like a GETNEXT, which skips 1.2.4.3 and
+		// 1.2.4.4 (NonWalkable) on its way from 1.2.4.2 to 1.2.4.5.
+		result, err := getCmdOutput("snmpbulkget", "-v2c", "-c", "public", "-On", "-Cn1", "-Cr1",
+			serverAddress.String(), "1.2.4.2", "1.2.4.4")
+		if err != nil {
+			suite.T().Errorf("cmd meet error: %+v", err)
+		}
+		assert.Equalf(suite.T(), []string{".1.2.4.5", ".1.2.4.5"}, responseOIDs(result),
+			"data snmpbulkget gets: \n%v", string(result))
+	})
 	suite.Run("SNMPGetPermissionDenied", func() {
 		result, err := getCmdOutput("snmpget", "-v2c", "-c", "public",
 			serverAddress.String(), "1.2.4.4")
@@ -280,6 +291,16 @@ func (suite *ServerTests) TestGetSetOids() {
 		lines := bytes.Split(bytes.TrimSpace(result), []byte("\n"))
 		assert.NotEqual(suite.T(), []byte{}, result, "data SNMPGetNext gets: \n%v", string(result))
 		assert.Equalf(suite.T(), 1, len(lines), "data SNMPGetNext gets: \n%v", string(result))
+	})
+	suite.Run("SNMPGetNextMultipleVarbinds", func() {
+		// RFC 3416 §4.2.2: each varbind is answered with its own successor.
+		result, err := getCmdOutput("snmpgetnext", "-v2c", "-c", "public", "-On",
+			serverAddress.String(), "1.2.3.1", "1.2.3.2")
+		if err != nil {
+			suite.T().Errorf("cmd meet error: %+v", err)
+		}
+		assert.Equalf(suite.T(), []string{".1.2.3.2", ".1.2.3.3"}, responseOIDs(result),
+			"data SNMPGetNext gets: \n%v", string(result))
 	})
 	suite.Run("SNMPWalk", func() {
 		result, err := getCmdOutput("snmpwalk", "-v2c", "-c", "public",
@@ -436,6 +457,17 @@ func (suite *ServerTests) TestGetSetOids() {
 		assert.Equalf(suite.T(),
 			".1.2.4.2.0 = No more variables left in this MIB View (It is past the end of the MIB tree)",
 			string(lines[1]), "data snmpwalk gets: \n%v", string(lines[1]))
+	})
+	suite.Run("SNMPBulkGetNonRepeaterInstance", func() {
+		// RFC 3416 §4.2.3: a non-repeater is answered like a GETNEXT, so one
+		// naming an existing instance gets that instance's successor.
+		result, err := getCmdOutput("snmpbulkget", "-v2c", "-c", "public", "-On", "-Cn1", "-Cr1",
+			serverAddress.String(), "1.2.3.1", "1.2.3")
+		if err != nil {
+			suite.T().Errorf("cmd meet error: %+v", err)
+		}
+		assert.Equalf(suite.T(), []string{".1.2.3.2", ".1.2.3.1"}, responseOIDs(result),
+			"data snmpbulkget gets: \n%v", string(result))
 	})
 	suite.Run("SNMPWalk_UnknownUser", func() {
 		result, err := getCmdOutput("snmpwalk", "-v3", "-n", "public", "-u", "UnknownUser",
@@ -647,4 +679,14 @@ func getCmdOutput(s0 string, s ...string) ([]byte, error) {
 	result, err := val.Output()
 	val.Wait()
 	return result, err
+}
+
+// responseOIDs returns the OID at the start of each line of net-snmp output
+// printed with -On.
+func responseOIDs(result []byte) []string {
+	var oids []string
+	for _, line := range bytes.Split(bytes.TrimSpace(result), []byte("\n")) {
+		oids = append(oids, string(bytes.SplitN(line, []byte(" = "), 2)[0]))
+	}
+	return oids
 }
