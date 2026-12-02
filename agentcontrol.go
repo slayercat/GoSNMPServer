@@ -16,6 +16,10 @@ type FuncGetAuthoritativeEngineTime func() uint32
 //
 //	One server (port) could ONLY have one MasterAgent
 type MasterAgent struct {
+	// MaxBulkResponseBytes limits the complete encoded GETBULK reply. Zero uses
+	// the IPv4 UDP payload ceiling. SNMPv3 peers can advertise a smaller limit.
+	MaxBulkResponseBytes int
+
 	SecurityConfig SecurityConfig
 
 	SubAgents []*SubAgent
@@ -25,6 +29,7 @@ type MasterAgent struct {
 	priv struct {
 		communityToSubAgent map[string]*SubAgent
 		defaultSubAgent     *SubAgent
+		bulkSilentDrops     uint32
 	}
 }
 
@@ -85,6 +90,9 @@ func (t *SNMPEngineID) Marshal() []byte {
 }
 
 func (t *MasterAgent) syncAndCheck() error {
+	if t.MaxBulkResponseBytes != 0 && (t.MaxBulkResponseBytes < 484 || t.MaxBulkResponseBytes > maxUDPResponseBytes) {
+		return errors.Errorf("MaxBulkResponseBytes must be zero or in [484, %d]", maxUDPResponseBytes)
+	}
 	if len(t.SubAgents) == 0 {
 		return errors.WithStack(errors.Errorf("MasterAgent shell have at least one SubAgents"))
 	}
@@ -137,7 +145,8 @@ func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
 			return nil, errors.WithMessagef(ErrUnsupportedProtoVersion, "Server sets snmpV3 Only")
 		}
 
-		return t.marshalPkt(t.ResponseForPkt(request))
+		response, err := t.ResponseForPkt(request)
+		return t.marshalPkt(request, response, err)
 		//
 	case gosnmp.Version3:
 		// check for initial - discover response / non Privacy Items
@@ -145,9 +154,9 @@ func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
 			val, err := t.ResponseForPkt(request)
 
 			if val == nil {
-				return t.marshalPkt(request, err)
+				return t.marshalPkt(request, request, err)
 			} else {
-				return t.marshalPkt(val, err)
+				return t.marshalPkt(request, val, err)
 			}
 		}
 		//v3 might want for Privacy
@@ -206,20 +215,21 @@ func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
 		val, err := t.ResponseForPkt(request)
 		if val == nil {
 			request.SecurityParameters = vhandle.SecurityParameters
-			return t.marshalPkt(request, err)
+			return t.marshalPkt(request, request, err)
 		} else {
 			securityParamters := usm
 			GenKeys(securityParamters)
 			GenSalt(securityParamters)
 			val.SecurityParameters = securityParamters
 
-			return t.marshalPkt(val, err)
+			return t.marshalPkt(request, val, err)
 		}
 	}
 	return nil, errors.WithStack(ErrUnsupportedProtoVersion)
 }
 
-func (t *MasterAgent) marshalPkt(pkt *gosnmp.SnmpPacket, err error) ([]byte, error) {
+func (t *MasterAgent) marshalPkt(request, pkt *gosnmp.SnmpPacket, err error) ([]byte, error) {
+	isBulk := request.PDUType == gosnmp.GetBulkRequest
 	// when err. marshal error pkt
 	if pkt == nil {
 		pkt = &gosnmp.SnmpPacket{}
@@ -231,12 +241,16 @@ func (t *MasterAgent) marshalPkt(pkt *gosnmp.SnmpPacket, err error) ([]byte, err
 		if errFill != nil {
 			return nil, err
 		}
-
-		return pkt.MarshalMsg()
 	}
-
-	out, err := pkt.MarshalMsg()
-	return out, err
+	if isBulk {
+		limit := t.bulkResponseLimit(request)
+		if pkt.Version == gosnmp.Version3 {
+			pkt.MsgMaxSize = udpReceiveBytes
+			pkt.MsgFlags &^= gosnmp.Reportable
+		}
+		return t.marshalBulkResponse(pkt, limit)
+	}
+	return pkt.MarshalMsg()
 }
 
 func (t *MasterAgent) getUsmSecurityParametersFromUser(username string) (*gosnmp.UsmSecurityParameters, error) {
