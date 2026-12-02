@@ -3,7 +3,6 @@ package GoSNMPServer
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/gosnmp/gosnmp"
@@ -289,12 +288,16 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
 	ret.PDUType = gosnmp.GetResponse
 	ret.Variables = []gosnmp.SnmpPDU{}
-	vc := uint8(len(i.Variables))
+	vc := len(i.Variables)
+	nonRepeaters := int(i.NonRepeaters)
+	if nonRepeaters > vc {
+		nonRepeaters = vc
+	}
 	t.Logger.Debugf("serveGetBulkRequest (vars=%d, non-repeaters=%d, max-repetitions=%d", vc, i.NonRepeaters, i.MaxRepetitions)
 
 	// handle Non-Repeaters
-	t.Logger.Debugf("handle non-repeaters (%d)", i.NonRepeaters)
-	for j := uint8(0); j < i.NonRepeaters; j++ {
+	t.Logger.Debugf("handle non-repeaters (%d)", nonRepeaters)
+	for j := 0; j < nonRepeaters; j++ {
 		queryForOid := i.Variables[j].Name
 		// RFC 3416 §4.2.3: a non-repeater is answered like a GETNEXT.
 		item := t.getNextWalkable(queryForOid)
@@ -307,19 +310,22 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 		ctl, snmperr := t.getForPDUValueControlResult(item, i)
 		if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
 			ret.Error = snmperr
-			ret.ErrorIndex = j
+			ret.ErrorIndex = uint8(j + 1)
 		}
 		ret.Variables = append(ret.Variables, ctl)
 	}
 
-	t.Logger.Debugf("handle remaining (%d, max-repetitions=%d)", vc-i.NonRepeaters, i.MaxRepetitions)
+	if nonRepeaters == vc {
+		return &ret, nil
+	}
+
+	t.Logger.Debugf("handle remaining (%d, max-repetitions=%d)", vc-nonRepeaters, i.MaxRepetitions)
 	eomv := make(map[string]struct{})
 	lastItem := &PDUValueControlItem{OID: i.Variables[0].Name}
 	for j := uint32(0); j < i.MaxRepetitions; j++ { // loop through repetitions
-		for k := i.NonRepeaters; k < vc; k++ { // loop through "repeaters"
+		for k := nonRepeaters; k < vc; k++ { // loop through "repeaters"
 			queryForOid := i.Variables[k].Name
-			queryForOidStriped := strings.TrimLeft(queryForOid, ".0")
-			item, before := t.getForPDUValueControl(queryForOidStriped)
+			item, before := t.getForPDUValueControl(queryForOid)
 			if !before {
 				item = t.NextPDU(item, 0)
 			} else {
@@ -340,7 +346,7 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 			ctl, snmperr := t.getForPDUValueControlResult(item, i)
 			if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
 				ret.Error = snmperr
-				ret.ErrorIndex = k
+				ret.ErrorIndex = uint8(k + 1)
 			}
 			lastItem = item
 			ret.Variables = append(ret.Variables, ctl)
@@ -357,7 +363,7 @@ func (t *SubAgent) serveGetNextRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 	ret.Variables = []gosnmp.SnmpPDU{}
 	// RFC 3416 §4.2.2: every varbind is answered independently, with the
 	// first walkable OID that follows its own name.
-	for _, v := range i.Variables {
+	for index, v := range i.Variables {
 		queryForOid := v.Name
 		item := t.getNextWalkable(queryForOid)
 		t.Logger.Debugf("serveGetNextRequest of %v. item=%v ", queryForOid, item)
@@ -368,7 +374,7 @@ func (t *SubAgent) serveGetNextRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 		ctl, snmperr := t.getForPDUValueControlResult(item, i)
 		if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
 			ret.Error = snmperr
-			ret.ErrorIndex = uint8(item.id)
+			ret.ErrorIndex = uint8(index + 1)
 		}
 		t.Logger.Debugf("getnext: append oid=%v. result=%v err=%v", item.OID, ctl, snmperr)
 		ret.Variables = append(ret.Variables, ctl)
@@ -476,7 +482,7 @@ func (t *SubAgent) getForPDUValueControl(oid string) (*PDUValueControlItem, bool
 // getNextWalkable returns the first walkable item whose OID follows oid, as a
 // GETNEXT answers it, or nil when there is none (endOfMibView).
 func (t *SubAgent) getNextWalkable(oid string) *PDUValueControlItem {
-	item, before := t.getForPDUValueControl(strings.TrimLeft(oid, ".0"))
+	item, before := t.getForPDUValueControl(oid)
 	if item != nil && !before {
 		item = t.NextPDU(item, 0)
 	}
