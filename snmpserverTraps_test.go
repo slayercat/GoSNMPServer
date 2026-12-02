@@ -25,8 +25,9 @@ func (suite *TrapTests) SetupTest() {
 }
 
 func (suite *TrapTests) TestTraps() {
-	var trapDataReceived gosnmp.SnmpPDU
-	var waiterReadyToWork = make(chan int, 1)
+	// The OnTrap callback hands each trap to the test through this channel,
+	// so the test never reads a value the server goroutine is writing.
+	var trapReceived = make(chan gosnmp.SnmpPDU, 1)
 	master := MasterAgent{
 		Logger: suite.Logger,
 		SecurityConfig: SecurityConfig{
@@ -52,14 +53,13 @@ func (suite *TrapTests) TestTraps() {
 						Type: gosnmp.OctetString,
 						OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
 
-							trapDataReceived = trapdata
 							dataret = nil
 							err = nil
 							if isInform {
 								//return something
 								dataret = Asn1OctetStringWrap("testInformReturn")
 							}
-							waiterReadyToWork <- 1
+							trapReceived <- trapdata
 							return
 						},
 						Document: "Trap",
@@ -89,8 +89,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "1.2.3.13", data)
 	})
 	suite.Run("Trapv1OctetString", func() {
@@ -100,8 +99,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "v1Test", data)
 	})
 	suite.Run("Inform", func() {
@@ -111,8 +109,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "inform", data)
 		assert.Equal(suite.T(), "", string(result))
 	})
@@ -127,8 +124,7 @@ func (suite *TrapTests) TestTraps() {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 				err, string(err.(*exec.ExitError).Stderr), string(result))
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), "1.2.3.13", data)
 	})
 	suite.Run("Trap V3", func() {
@@ -171,58 +167,70 @@ func (suite *TrapTests) TestTraps() {
 		if _, err := client.SendTrap(trap); err != nil {
 			panic(err)
 		}
-		_ = <-waiterReadyToWork
-		data := Asn1OctetStringUnwrap(trapDataReceived.Value)
+		data := Asn1OctetStringUnwrap((<-trapReceived).Value)
 		assert.Equal(suite.T(), ".1.3.6.1.6.3.1.1.5.1", data)
 	})
 	shandle.Shutdown()
+	<-stopWaitChain
 }
 
 func (suite *TrapTests) TestErrorTraps() {
 	var waiterReadyToWork = make(chan int, 1)
+	// Each sub-agent gets its own items: an item links to the next one in
+	// its own sub-agent.
+	errorTrapOIDs := func() []*PDUValueControlItem {
+		return []*PDUValueControlItem{
+			{
+				OID:  "1.2.4.1",
+				Type: gosnmp.OctetString,
+				OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
+					err = errors.New("OnTrap errors")
+					waiterReadyToWork <- 1
+					return
+				},
+				Document: "Trap",
+			},
+			{
+				OID:  "1.2.4.2",
+				Type: gosnmp.OctetString,
+				OnCheckPermission: func(pktVersion gosnmp.SnmpVersion, pduType gosnmp.PDUType, contextName string) PermissionAllowance {
+					waiterReadyToWork <- 2
+					return PermissionAllowanceDenied
+				},
+				OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
+					return
+				},
+				Document: "Trap",
+			},
+			{
+				OID:  "1.2.4.3",
+				Type: gosnmp.OctetString,
+				OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
+					waiterReadyToWork <- 3
+					panic("panic")
+				},
+				Document: "Trap",
+			},
+		}
+	}
 	master := MasterAgent{
 		Logger: suite.Logger,
 		SecurityConfig: SecurityConfig{
 			AuthoritativeEngineBoots: 1,
 			Users:                    []gosnmp.UsmSecurityParameters{},
 		},
+		// UserErrorMarkPacket is fixed per sub-agent before serving starts:
+		// flipping it between subtests raced with the server still reading it
+		// for the previous trap.
 		SubAgents: []*SubAgent{
 			{
 				CommunityIDs: []string{"public"},
-				OIDs: []*PDUValueControlItem{
-
-					{
-						OID:  "1.2.4.1",
-						Type: gosnmp.OctetString,
-						OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
-							err = errors.New("OnTrap errors")
-							waiterReadyToWork <- 1
-							return
-						},
-						Document: "Trap",
-					},
-					{
-						OID:  "1.2.4.2",
-						Type: gosnmp.OctetString,
-						OnCheckPermission: func(pktVersion gosnmp.SnmpVersion, pduType gosnmp.PDUType, contextName string) PermissionAllowance {
-							waiterReadyToWork <- 2
-							return PermissionAllowanceDenied
-						},
-						OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
-							return
-						},
-						Document: "Trap",
-					},
-					{
-						OID:  "1.2.4.3",
-						Type: gosnmp.OctetString,
-						OnTrap: func(isInform bool, trapdata gosnmp.SnmpPDU) (dataret interface{}, err error) {
-							waiterReadyToWork <- 3
-							panic("panic")
-						},
-						Document: "Trap",
-					},
-				},
+				OIDs:         errorTrapOIDs(),
+			},
+			{
+				CommunityIDs:        []string{"marked"},
+				UserErrorMarkPacket: true,
+				OIDs:                errorTrapOIDs(),
 			},
 		},
 	}
@@ -272,8 +280,7 @@ func (suite *TrapTests) TestErrorTraps() {
 		assert.Equal(suite.T(), 3, rr)
 	})
 	suite.Run("TestFail-UserErrorMarkPacket", func() {
-		master.SubAgents[0].UserErrorMarkPacket = true
-		result, err := getCmdOutput("snmptrap", "-v2c", "-c", "public", serverAddress.String(),
+		result, err := getCmdOutput("snmptrap", "-v2c", "-c", "marked", serverAddress.String(),
 			"", "1.2.4.2", "1.2.4.1", "s", "1.2.3.13")
 		if err != nil {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
@@ -281,11 +288,9 @@ func (suite *TrapTests) TestErrorTraps() {
 		}
 		rr := <-waiterReadyToWork
 		assert.Equal(suite.T(), 1, rr)
-		master.SubAgents[0].UserErrorMarkPacket = false
 	})
 	suite.Run("TestPanic-UserErrorMarkPacket", func() {
-		master.SubAgents[0].UserErrorMarkPacket = true
-		result, err := getCmdOutput("snmptrap", "-v2c", "-c", "public", serverAddress.String(),
+		result, err := getCmdOutput("snmptrap", "-v2c", "-c", "marked", serverAddress.String(),
 			"", "1.2.4.3", "1.2.4.3", "s", "1.2.3.13")
 		if err != nil {
 			suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
@@ -293,9 +298,9 @@ func (suite *TrapTests) TestErrorTraps() {
 		}
 		rr := <-waiterReadyToWork
 		assert.Equal(suite.T(), 3, rr)
-		master.SubAgents[0].UserErrorMarkPacket = false
 	})
 	shandle.Shutdown()
+	<-stopWaitChain
 }
 
 func TestTrapTestsSuite(t *testing.T) {

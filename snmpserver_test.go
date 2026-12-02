@@ -243,6 +243,7 @@ func (suite *ServerTests) TestErrors() {
 		})
 	})
 	shandle.Shutdown()
+	<-stopWaitChain
 }
 
 func (suite *ServerTests) TestGetSetOids() {
@@ -335,7 +336,14 @@ func (suite *ServerTests) TestGetSetOids() {
 				suite.T().Errorf("cmd meet error: %+v.\nresultErr=%v\n resultout=%v",
 					err, string(err.(*exec.ExitError).Stderr), string(result))
 			}
-			assert.Equal(suite.T(), ".1.2.3.4.5", suite.privGetSetOIDS.val_ObjectIdentifier)
+			// Read the value back through the agent: OnSet stored it on the
+			// server goroutine, which this test goroutine must not read.
+			result, err = getCmdOutput("snmpget", "-v2c", "-c", "public", "-On", serverAddress.String(),
+				"1.2.3.4")
+			if err != nil {
+				suite.T().Errorf("cmd meet error: %+v", err)
+			}
+			assert.Equal(suite.T(), ".1.2.3.4 = OID: .1.2.3.4.5", string(bytes.TrimSpace(result)))
 		})
 		suite.Run("IPAddress", func() {
 			result, err := getCmdOutput("snmpset", "-v2c", "-c", "public", serverAddress.String(),
