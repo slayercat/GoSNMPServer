@@ -229,7 +229,7 @@ func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 	for id, varItem := range i.Variables {
 		item, before := t.getForPDUValueControl(varItem.Name)
 		if item == nil || before {
-			if ret.Error == gosnmp.NoError {
+			if i.Version == gosnmp.Version1 && ret.Error == gosnmp.NoError {
 				ret.Error = gosnmp.NoSuchName
 				ret.ErrorIndex = uint8(id)
 			}
