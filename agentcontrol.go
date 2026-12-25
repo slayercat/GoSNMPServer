@@ -30,21 +30,37 @@ type MasterAgent struct {
 		communityToSubAgent map[string]*SubAgent
 		defaultSubAgent     *SubAgent
 		bulkSilentDrops     uint32
+		strictEngineID      string
+		strictUsers         map[string]strictUSMUser
+		usmUnknownEngineIDs uint32
+		usmNotInTimeWindows uint32
 	}
 }
 
 type SecurityConfig struct {
+	// NoSecurity is used for mark no security check
 	NoSecurity bool
-
 	// SnmpV3Only is used for mark only snmpv3 is supported
 	SnmpV3Only bool
 
+	// StrictReadOnly accepts only authorized v2c and v3 GET, GETNEXT and
+	// GETBULK requests. v3 uses the empty context and authenticated USM.
+	// With no USM users there is no v3 engine. SnmpV3Only disables v2c.
+	StrictReadOnly bool
+
 	// AuthoritativeEngineID is SNMPV3 AuthoritativeEngineID
 	AuthoritativeEngineID SNMPEngineID
+	// AuthoritativeEngineIDBytes is the complete RFC 3411 engine ID on the
+	// wire. In StrictReadOnly mode it overrides AuthoritativeEngineID if
+	// non-nil; the bytes are copied at startup.
+	AuthoritativeEngineIDBytes []byte
 	// AuthoritativeEngineBoots is SNMPV3 AuthoritativeEngineBoots
+	// Strict SNMPv3 callers must persist and increment boots before serving
+	// again with the same engine ID.
 	AuthoritativeEngineBoots uint32
 	// OnGetAuthoritativeEngineTime will be called to get SNMPV3 AuthoritativeEngineTime
-	//      if sets to nil, the sys boottime will be used
+	// If nil, strict mode uses elapsed time since startup; legacy mode uses
+	// system uptime.
 	OnGetAuthoritativeEngineTime FuncGetAuthoritativeEngineTime
 
 	Users []gosnmp.UsmSecurityParameters
@@ -104,6 +120,9 @@ func (t *MasterAgent) syncAndCheck() error {
 		//Set New NIL Logger
 		t.Logger = NewDiscardLogger()
 	}
+	if t.SecurityConfig.StrictReadOnly {
+		return t.prepareStrictReadOnly()
+	}
 	if t.SecurityConfig.OnGetAuthoritativeEngineTime == nil {
 		t.SecurityConfig.OnGetAuthoritativeEngineTime = DefaultGetAuthoritativeEngineTime
 	}
@@ -132,6 +151,9 @@ func (t *MasterAgent) getUserNameFromRequest(request *gosnmp.SnmpPacket) string 
 }
 
 func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
+	if t.SecurityConfig.StrictReadOnly {
+		return t.respondStrictReadOnly(i)
+	}
 	// Decode
 	vhandle := gosnmp.GoSNMP{}
 	vhandle.Logger = gosnmp.NewLogger(&SnmpLoggerAdapter{t.Logger})
@@ -173,25 +195,23 @@ func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
 			return nil, err
 		}
 
-		if !t.SecurityConfig.NoSecurity{
+		if !t.SecurityConfig.NoSecurity {
 			// https://pkg.go.dev/github.com/gosnmp/gosnmp#SnmpV3MsgFlags
 			userAuthMode := gosnmp.NoAuthNoPriv
 
-
 			if usm.AuthenticationProtocol > gosnmp.NoAuth {
-					userAuthMode = gosnmp.AuthNoPriv
+				userAuthMode = gosnmp.AuthNoPriv
 			}
-
 
 			if usm.PrivacyProtocol > gosnmp.NoPriv {
-					userAuthMode = gosnmp.AuthPriv
+				userAuthMode = gosnmp.AuthPriv
 			}
 
-			requestAuthMode := request.MsgFlags&gosnmp.AuthPriv /*3*/ 
+			requestAuthMode := request.MsgFlags & gosnmp.AuthPriv /*3*/
 
 			if requestAuthMode != gosnmp.SnmpV3MsgFlags(userAuthMode) {
-				return nil, 
-					errors.WithMessagef(ErrNoPermission, 
+				return nil,
+					errors.WithMessagef(ErrNoPermission,
 						"user %v required %v, got %v", username, userAuthMode.String(), request.MsgFlags.String())
 			}
 		}
@@ -293,9 +313,19 @@ func (t *MasterAgent) fillErrorPkt(err error, io *gosnmp.SnmpPacket) error {
 	return nil
 }
 
+// ResponseForPkt serves a packet whose wire security processing has already
+// been performed by the caller. Use ResponseForBuffer for network data.
 func (t *MasterAgent) ResponseForPkt(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
+	if t.SecurityConfig.StrictReadOnly {
+		if err := t.checkStrictRequest(i); err != nil {
+			return nil, err
+		}
+	}
 	subAgent := t.findForSubAgent(i)
 	if subAgent == nil {
+		if t.SecurityConfig.StrictReadOnly {
+			return nil, ErrNoSNMPInstance
+		}
 		return i, errors.WithStack(ErrNoSNMPInstance)
 	}
 	return subAgent.Serve(i)
@@ -332,6 +362,9 @@ func (t *MasterAgent) SyncConfig() error {
 }
 
 func (t *MasterAgent) findForSubAgent(packet *gosnmp.SnmpPacket) *SubAgent {
+	if t.SecurityConfig.StrictReadOnly && packet.Version == gosnmp.Version2c && packet.Community == "" {
+		return nil
+	}
 	if subAgent, ok := t.priv.communityToSubAgent[getPktContextOrCommunity(packet)]; ok {
 		return subAgent
 	}

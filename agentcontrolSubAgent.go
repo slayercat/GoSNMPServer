@@ -252,14 +252,11 @@ func (t *SubAgent) getException(name string, request *gosnmp.SnmpPacket) gosnmp.
 
 func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
-	t.Logger.Debugf("before copy: %v...After copy:%v",
-		i.SecurityParameters.(*gosnmp.UsmSecurityParameters),
-		ret.SecurityParameters.(*gosnmp.UsmSecurityParameters))
 	ret.PDUType = gosnmp.GetResponse
 	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
 	ret.Variables = []gosnmp.SnmpPDU{}
 	t.Logger.Debugf("i.Version == %v len(i.Variables) = %v.", i.Version, len(i.Variables))
-	if i.Version == gosnmp.Version3 && len(i.Variables) == 0 {
+	if i.Version == gosnmp.Version3 && len(i.Variables) == 0 && !t.master.SecurityConfig.StrictReadOnly {
 		// SNMP V3 hello packet
 		mb, _ := t.master.getUsmSecurityParametersFromUser("")
 		ret.SecurityParameters = mb
@@ -340,7 +337,7 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 				continue // Look for the next OID accessible to this request.
 			}
 			if status != gosnmp.NoError {
-				ret.Error, ret.ErrorIndex = gosnmp.GenErr, uint8(index + 1)
+				ret.Error, ret.ErrorIndex = gosnmp.GenErr, uint8(index+1)
 				ret.Variables = i.Variables
 				return false
 			}
