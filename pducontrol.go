@@ -43,6 +43,10 @@ type FuncPDUControlSet func(value interface{}) error
 type PDUValueControlItem struct {
 	// OID controls which OID does this PDUValue works
 	OID string
+	// ObjectOID is the object prefix used to classify missing GET instances.
+	// It defaults to OID without the last subidentifier. Set it explicitly
+	// for table columns whose index spans multiple subidentifiers.
+	ObjectOID string
 	// Type defines which type this OID is.
 	Type gosnmp.Asn1BER
 

@@ -3,6 +3,7 @@ package GoSNMPServer
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/gosnmp/gosnmp"
@@ -18,7 +19,8 @@ type SubAgent struct {
 	// OIDs for Read/Write actions
 	OIDs []*PDUValueControlItem
 
-	oidLock sync.Mutex
+	oidLock           sync.Mutex
+	instancesByObject map[string][]*PDUValueControlItem
 
 	// UserErrorMarkPacket decides if shll treat user returned error as generr
 	UserErrorMarkPacket bool
@@ -35,14 +37,27 @@ func (t *SubAgent) SyncConfig() error {
 
 	t.Logger.Debugf("Total OIDs of %v: %v", t.CommunityIDs, len(t.OIDs))
 
+	objects := make(map[string][]*PDUValueControlItem)
 	for _, oid := range t.OIDs {
 		if err := VerifyOid(oid.OID); err != nil {
 			return err
 		}
+		name := strings.TrimPrefix(oid.OID, ".")
+		object := strings.TrimPrefix(oid.ObjectOID, ".")
+		if oid.ObjectOID == "" {
+			if last := strings.LastIndexByte(name, '.'); last > 0 {
+				object = name[:last]
+			}
+		} else if object == "" || !strings.HasPrefix(name, object+".") {
+			return fmt.Errorf("object OID %q must be a prefix of instance %q", oid.ObjectOID, oid.OID)
+		}
+		if object != "" && oid.OnGet != nil {
+			objects[object] = append(objects[object], oid)
+		}
 	}
 
 	if len(t.OIDs) < 2 {
-		//to small to link
+		t.instancesByObject = objects
 		return nil
 	}
 
@@ -54,6 +69,7 @@ func (t *SubAgent) SyncConfig() error {
 		}
 	}
 
+	t.instancesByObject = objects
 	t.OIDs[0].id = 0
 	for i := 1; i < len(t.OIDs); i++ {
 		t.OIDs[i-1].nextPDU = t.OIDs[i]
@@ -210,6 +226,30 @@ func (t *SubAgent) trapForPDUValueControlResult(item *PDUValueControlItem,
 	}, gosnmp.NoError
 }
 
+// RFC 3416 §4.2.1 distinguishes a missing instance from an unknown object
+// using the objects visible to the request. Never invoke a getter on a miss.
+func (t *SubAgent) getException(name string, request *gosnmp.SnmpPacket) gosnmp.SnmpPDU {
+	// SyncConfig replaces the whole index. Run permission callbacks unlocked.
+	t.oidLock.Lock()
+	objects := t.instancesByObject
+	t.oidLock.Unlock()
+
+	prefix := strings.TrimPrefix(name, ".")
+	for {
+		for _, item := range objects[prefix] {
+			if t.checkPermission(item, request) == PermissionAllowanceAllowed {
+				return t.getPDUNoSuchInstance(name)
+			}
+		}
+		last := strings.LastIndexByte(prefix, '.')
+		if last < 0 {
+			break
+		}
+		prefix = prefix[:last]
+	}
+	return t.getPDU(name, gosnmp.NoSuchObject, nil)
+}
+
 func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
 	t.Logger.Debugf("before copy: %v...After copy:%v",
@@ -234,7 +274,7 @@ func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 			if i.Version == gosnmp.Version1 {
 				ret.Error = gosnmp.NoSuchName
 			} else {
-				value = t.getPDUNoSuchInstance(varItem.Name)
+				value = t.getException(varItem.Name, i)
 			}
 		} else {
 			value, ret.Error = t.getForPDUValueControlResult(item, i)

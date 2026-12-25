@@ -152,7 +152,7 @@ func (suite *ResponseForBufferTestSuite) TestSnmpv3EncryptedRequest() {
 	assert.Equal(suite.T(), uint32(123), response.SecurityParameters.(*gosnmp.UsmSecurityParameters).AuthoritativeEngineBoots)
 	assert.NotEqual(suite.T(), 0, response.SecurityParameters.(*gosnmp.UsmSecurityParameters).AuthoritativeEngineTime)
 	assert.Equal(suite.T(), uint32(821490645), response.MsgID)
-	assert.Equal(suite.T(), gosnmp.NoSuchInstance, response.Variables[0].Type)
+	assert.Equal(suite.T(), gosnmp.NoSuchObject, response.Variables[0].Type)
 }
 
 func (suite *ResponseForBufferTestSuite) TestSnmpv3GetNextRequestInitial() {
