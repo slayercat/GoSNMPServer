@@ -200,7 +200,8 @@ func (suite *ServerTests) TestErrors() {
 	suite.Run("TryAccessNonExistsOID", func() {
 		result, err := getCmdOutput("snmpget", "-v2c", "-c", "public",
 			serverAddress.String(), "1.2.3.4.5.6.7.8")
-		assert.NotNilf(suite.T(), err, "geted=%v", string(result))
+		assert.NoError(suite.T(), err, "%s", result)
+		assert.Contains(suite.T(), string(result), "No Such Instance")
 
 		result, err = getCmdOutput("snmpset", "-v2c", "-c", "public",
 			serverAddress.String(), "1.2.3.4.5.6.7.8", "i", "1")

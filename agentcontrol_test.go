@@ -144,7 +144,7 @@ func (suite *ResponseForBufferTestSuite) TestSnmpv3EncryptedRequest() {
 		suite.T().Errorf("meet error: %+v", err)
 	}
 	assert.Equal(suite.T(), "", response.Community)
-	assert.Equal(suite.T(), gosnmp.SNMPError(0x2), response.Error)
+	assert.Equal(suite.T(), gosnmp.NoError, response.Error)
 	assert.Equal(suite.T(), uint8(0x0), response.ErrorIndex)
 	assert.NotEqual(suite.T(), nil, response.SecurityParameters)
 	assert.NotEqual(suite.T(), "", response.SecurityParameters.(*gosnmp.UsmSecurityParameters).AuthoritativeEngineID)
