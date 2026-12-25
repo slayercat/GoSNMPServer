@@ -216,6 +216,7 @@ func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 		i.SecurityParameters.(*gosnmp.UsmSecurityParameters),
 		ret.SecurityParameters.(*gosnmp.UsmSecurityParameters))
 	ret.PDUType = gosnmp.GetResponse
+	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
 	ret.Variables = []gosnmp.SnmpPDU{}
 	t.Logger.Debugf("i.Version == %v len(i.Variables) = %v.", i.Version, len(i.Variables))
 	if i.Version == gosnmp.Version3 && len(i.Variables) == 0 {
@@ -228,21 +229,23 @@ func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 	}
 	for id, varItem := range i.Variables {
 		item, before := t.getForPDUValueControl(varItem.Name)
+		var value gosnmp.SnmpPDU
 		if item == nil || before {
-			if i.Version == gosnmp.Version1 && ret.Error == gosnmp.NoError {
+			if i.Version == gosnmp.Version1 {
 				ret.Error = gosnmp.NoSuchName
-				ret.ErrorIndex = uint8(id)
+			} else {
+				value = t.getPDUNoSuchInstance(varItem.Name)
 			}
-			ret.Variables = append(ret.Variables, t.getPDUNoSuchInstance(varItem.Name))
-			continue
+		} else {
+			value, ret.Error = t.getForPDUValueControlResult(item, i)
 		}
-
-		ctl, snmperr := t.getForPDUValueControlResult(item, i)
-		if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
-			ret.Error = snmperr
-			ret.ErrorIndex = uint8(id)
+		if ret.Error != gosnmp.NoError {
+			// A failed GET echoes the request bindings and uses a one-based index.
+			ret.ErrorIndex = uint8(id + 1)
+			ret.Variables = i.Variables
+			return &ret, nil
 		}
-		ret.Variables = append(ret.Variables, ctl)
+		ret.Variables = append(ret.Variables, value)
 	}
 
 	return &ret, nil
