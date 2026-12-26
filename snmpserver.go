@@ -87,6 +87,8 @@ func (server *SNMPServer) endRequest() {
 	}
 }
 
+// ServeForever handles requests until shutdown or a listener failure. Request
+// rejections are handled by ServeNextRequest and do not stop the listener.
 func (server *SNMPServer) ServeForever() error {
 	if server.wconnStream == nil {
 		return errors.New("Not Listen")
@@ -95,12 +97,8 @@ func (server *SNMPServer) ServeForever() error {
 	for {
 		err := server.ServeNextRequest()
 		if err != nil {
-			if err == errServerClosing {
-				return nil
-			}
-			var opError *net.OpError
-			if errors.As(err, &opError) {
-				server.logger.Debugf("ServeForever: break because of serveNextRequest error %v", opError)
+			if err == errServerClosing ||
+				(atomic.LoadInt32(&server.requestState) < 0 && errors.Is(err, net.ErrClosed)) {
 				return nil
 			}
 
@@ -142,7 +140,7 @@ func (server *SNMPServer) ServeNextRequest() (err error) {
 	}
 	if len(result) != 0 {
 		if errreply := replyer.ReplyPDU(result); errreply != nil {
-			server.logger.Errorf("Reply PDU meet err:", errreply)
+			server.logger.Errorf("send SNMP response: %v", errreply)
 			replyer.Shutdown()
 			return nil
 		}
