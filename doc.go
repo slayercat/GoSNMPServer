@@ -59,5 +59,32 @@ Append `GoSNMPServer.PDUValueControlItem` to your SubAgent OIDS:
 		OnGet:    func() (value interface{}, err error) { return GoSNMPServer.Asn1IntegerWrap(ifIndex), nil },
 		Document: "ifIndex",
 	},
+
+# Dynamic MIBs
+
+Set SubAgent.OpenReadView to take one snapshot for each nonempty GET, GETNEXT or
+GETBULK. A walk may issue several requests. In this example the application
+provides table.SnapshotFor and filters the snapshot for the caller.
+
+	sub.OpenReadView = func(req *gosnmp.SnmpPacket) GoSNMPServer.ReadView {
+		snapshot := table.SnapshotFor(req)
+		return GoSNMPServer.ReadView{
+			Get:   snapshot.Get,
+			Next:  snapshot.Next,
+			Close: snapshot.Close,
+		}
+	}
+
+The view handles all reads for the sub-agent, including any static OIDs you
+want to expose. Get looks up an exact name. Next returns the first visible
+successor in numeric OID order. Return gosnmp.NoError with NoSuchObject or
+NoSuchInstance for a GET miss, or with EndOfMibView at the end of a walk.
+Return gosnmp.GenErr for a backend failure. Close runs before encoding, so
+copy values that would become invalid when you release the snapshot.
+
+Successful reads may contain more than 255 bindings. GoSNMP stores ErrorIndex
+in a uint8. If a read fails at binding 256 or later, the server logs the
+position and returns tooBig with index zero so the caller can retry in
+smaller batches.
 */
 package GoSNMPServer

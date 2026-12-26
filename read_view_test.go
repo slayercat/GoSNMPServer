@@ -129,28 +129,24 @@ func TestOpenReadViewGetNextBulkAndLifecycle(t *testing.T) {
 		t.Fatalf("unexpected GenErr reply: %+v", errReply)
 	}
 
-	// 5. Requests exceeding 255 bindings return TooBig without opening a view.
-	beforeTooBig := atomic.LoadInt32(&opened)
-	tooMany := make([]gosnmp.SnmpPDU, maxReadRequestBindings+1)
-	for i := range tooMany {
-		tooMany[i] = gosnmp.SnmpPDU{Name: ".1.3.6.1.2.1.1.1.0"}
+	// 5. The width of ErrorIndex does not limit a successful read.
+	bindings := make([]gosnmp.SnmpPDU, 256)
+	for i := range bindings {
+		bindings[i] = gosnmp.SnmpPDU{Name: entries[0].Name, Type: gosnmp.Null}
 	}
 	bigReply, err := master.ResponseForPkt(&gosnmp.SnmpPacket{
 		Version:   gosnmp.Version2c,
 		Community: "public",
 		PDUType:   gosnmp.GetRequest,
-		Variables: tooMany,
+		Variables: bindings,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bigReply.Error != gosnmp.TooBig || bigReply.ErrorIndex != 0 || len(bigReply.Variables) != 0 {
-		t.Fatalf("unexpected TooBig reply: %+v", bigReply)
+	if bigReply.Error != gosnmp.NoError || bigReply.ErrorIndex != 0 || len(bigReply.Variables) != len(bindings) {
+		t.Fatalf("large GET returned %s at %d with %d bindings", bigReply.Error, bigReply.ErrorIndex, len(bigReply.Variables))
 	}
-	if atomic.LoadInt32(&opened) != beforeTooBig {
-		t.Fatalf("OpenReadView should not be called when request exceeds %d bindings", maxReadRequestBindings)
-	}
-	if atomic.LoadInt32(&opened) != 4 || atomic.LoadInt32(&closed) != 4 {
-		t.Fatalf("view lifecycle mismatch: opened=%d closed=%d, want 4/4", opened, closed)
+	if atomic.LoadInt32(&opened) != 5 || atomic.LoadInt32(&closed) != 5 {
+		t.Fatalf("view lifecycle mismatch: opened=%d closed=%d, want 5/5", opened, closed)
 	}
 }

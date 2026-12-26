@@ -124,7 +124,7 @@ func TestBulkWireSizeBoundaries(t *testing.T) {
 	wire, err = master.marshalBulkResponse(&pkt, len(wire)-1)
 	require.NoError(t, err)
 	require.Nil(t, wire)
-	require.Equal(t, uint32(1), master.priv.bulkSilentDrops)
+	require.Equal(t, uint32(1), master.priv.silentDrops)
 }
 
 func TestBulkKeepsColumnOrderAtEndOfMIB(t *testing.T) {
@@ -170,7 +170,7 @@ func TestBulkProcessingErrorPreservesRequest(t *testing.T) {
 	wire, err := master.marshalBulkResponse(reply, len(encoded)-1)
 	require.NoError(t, err)
 	require.Nil(t, wire)
-	require.Equal(t, uint32(1), master.priv.bulkSilentDrops)
+	require.Equal(t, uint32(1), master.priv.silentDrops)
 }
 
 func TestBulkTruncatesWithinRepetition(t *testing.T) {

@@ -29,7 +29,7 @@ type MasterAgent struct {
 	priv struct {
 		communityToSubAgent map[string]*SubAgent
 		defaultSubAgent     *SubAgent
-		bulkSilentDrops     uint32
+		silentDrops         uint32
 	}
 }
 
@@ -229,7 +229,9 @@ func (t *MasterAgent) ResponseForBuffer(i []byte) ([]byte, error) {
 }
 
 func (t *MasterAgent) marshalPkt(request, pkt *gosnmp.SnmpPacket, err error) ([]byte, error) {
-	isBulk := request.PDUType == gosnmp.GetBulkRequest
+	// An error response may reuse and modify the request packet.
+	operation := request.PDUType
+	limit := t.readResponseLimit(request)
 	// when err. marshal error pkt
 	if pkt == nil {
 		pkt = &gosnmp.SnmpPacket{}
@@ -242,15 +244,17 @@ func (t *MasterAgent) marshalPkt(request, pkt *gosnmp.SnmpPacket, err error) ([]
 			return nil, err
 		}
 	}
-	if isBulk {
-		limit := t.bulkResponseLimit(request)
-		if pkt.Version == gosnmp.Version3 {
-			pkt.MsgMaxSize = udpReceiveBytes
-			pkt.MsgFlags &^= gosnmp.Reportable
-		}
+	if !isReadRequest(operation) || pkt.PDUType != gosnmp.GetResponse {
+		return pkt.MarshalMsg()
+	}
+	if pkt.Version == gosnmp.Version3 {
+		pkt.MsgMaxSize = udpReceiveBytes
+		pkt.MsgFlags &^= gosnmp.Reportable
+	}
+	if operation == gosnmp.GetBulkRequest {
 		return t.marshalBulkResponse(pkt, limit)
 	}
-	return pkt.MarshalMsg()
+	return t.marshalReadResponse(request, pkt, limit)
 }
 
 func (t *MasterAgent) getUsmSecurityParametersFromUser(username string) (*gosnmp.UsmSecurityParameters, error) {

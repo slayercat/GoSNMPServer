@@ -2,6 +2,7 @@ package GoSNMPServer
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -9,8 +10,6 @@ import (
 	"github.com/gosnmp/gosnmp"
 	"github.com/pkg/errors"
 )
-
-const maxReadRequestBindings = 255 // SnmpPacket.ErrorIndex is one octet.
 
 type SubAgent struct {
 	// CommunityIDs lists the SNMPv3 contexts or SNMPv1/v2c communities served
@@ -21,10 +20,10 @@ type SubAgent struct {
 	// OIDs for Read/Write actions
 	OIDs []*PDUValueControlItem
 
-	// OpenReadView replaces OIDs for one nonempty GET, GETNEXT or GETBULK.
-	// Treat the request as read-only. The view is opened after master-agent
-	// routing and authorization, for at most 255 request bindings. The
-	// callbacks decide what OIDs it exposes.
+	// OpenReadView replaces all static OID lookups for a nonempty GET,
+	// GETNEXT or GETBULK after routing. Treat the request as read-only.
+	// The view decides which objects are visible. Each request in a walk
+	// opens its own view. SET and trap handling still use OIDs.
 	OpenReadView func(*gosnmp.SnmpPacket) ReadView
 
 	oidLock           sync.Mutex
@@ -38,12 +37,14 @@ type SubAgent struct {
 	master *MasterAgent
 }
 
-// ReadView resolves bindings against one request's view. Get resolves the
-// given OID; Next returns its first accessible lexicographic successor.
-// Use NoError with a varbind exception (NoSuchObject, NoSuchInstance or
-// EndOfMibView). A missing required callback yields GenErr. Close is optional
-// and runs once per view after processing, including on early exit. Returned
-// values must remain valid for response encoding after Close.
+// ReadView resolves the bindings of one request against a single snapshot.
+// Get returns the exact value or a NoSuchObject or NoSuchInstance exception.
+// Next returns the first accessible lexicographic successor or EndOfMibView.
+// Return NoError for both values and exceptions. SNMPv1 translates exceptions
+// to NoSuchName. Return GenErr on failure. Other errors become GenErr except
+// for TooBig and SNMPv1 NoSuchName. A missing required callback yields GenErr.
+// Close, if set, runs once even on early exit. Returned values must remain
+// valid for encoding after Close.
 type ReadView struct {
 	Get   func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)
 	Next  func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)
@@ -102,12 +103,6 @@ func (t *SubAgent) SyncConfig() error {
 
 func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 	if t.OpenReadView != nil && len(i.Variables) != 0 && isReadRequest(i.PDUType) {
-		if len(i.Variables) > maxReadRequestBindings {
-			reply := copySnmpPacket(i)
-			reply.PDUType, reply.Error, reply.ErrorIndex = gosnmp.GetResponse, gosnmp.TooBig, 0
-			reply.Variables = nil
-			return &reply, nil
-		}
 		return t.serveReadView(i, t.OpenReadView(i))
 	}
 	switch i.PDUType {
@@ -130,21 +125,54 @@ func isReadRequest(pduType gosnmp.PDUType) bool {
 	return pduType == gosnmp.GetRequest || pduType == gosnmp.GetNextRequest || pduType == gosnmp.GetBulkRequest
 }
 
+// lookup translates the view's result into the exceptions and error statuses
+// allowed for this operation (RFC 1157 §4.1.2–3 and RFC 3416 §4.2.1–3).
+func (view ReadView) lookup(request *gosnmp.SnmpPacket, name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+	exact := request.PDUType == gosnmp.GetRequest
+	resolve := view.Next
+	if exact {
+		resolve = view.Get
+	}
+	if resolve == nil {
+		return gosnmp.SnmpPDU{}, gosnmp.GenErr
+	}
+	value, status := resolve(name)
+	if status != gosnmp.NoError {
+		if status == gosnmp.TooBig || (request.Version == gosnmp.Version1 && status == gosnmp.NoSuchName) {
+			return gosnmp.SnmpPDU{}, status
+		}
+		return gosnmp.SnmpPDU{}, gosnmp.GenErr
+	}
+
+	switch value.Type {
+	case gosnmp.NoSuchObject, gosnmp.NoSuchInstance:
+		if !exact {
+			return gosnmp.SnmpPDU{}, gosnmp.GenErr
+		}
+	case gosnmp.EndOfMibView:
+		if exact {
+			return gosnmp.SnmpPDU{}, gosnmp.GenErr
+		}
+	default:
+		if exact {
+			value.Name = name
+		}
+		return value, gosnmp.NoError
+	}
+	if request.Version == gosnmp.Version1 {
+		return gosnmp.SnmpPDU{}, gosnmp.NoSuchName
+	}
+	return gosnmp.SnmpPDU{Name: name, Type: value.Type}, gosnmp.NoError
+}
+
 func (t *SubAgent) serveReadView(request *gosnmp.SnmpPacket, view ReadView) (*gosnmp.SnmpPacket, error) {
 	if view.Close != nil {
 		defer view.Close()
 	}
-	lookup := view.Next
-	if request.PDUType == gosnmp.GetRequest {
-		lookup = view.Get
-	}
-	if lookup == nil {
-		lookup = func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-			return gosnmp.SnmpPDU{}, gosnmp.GenErr
-		}
-	}
 	if request.PDUType == gosnmp.GetBulkRequest {
-		return t.serveGetBulkRequest(request, lookup)
+		return t.serveGetBulkRequest(request, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+			return view.lookup(request, name)
+		})
 	}
 
 	reply := copySnmpPacket(request)
@@ -152,9 +180,9 @@ func (t *SubAgent) serveReadView(request *gosnmp.SnmpPacket, view ReadView) (*go
 	reply.Error, reply.ErrorIndex = gosnmp.NoError, 0
 	reply.Variables = make([]gosnmp.SnmpPDU, 0, len(request.Variables))
 	for index, binding := range request.Variables {
-		value, status := lookup(binding.Name)
+		value, status := view.lookup(request, binding.Name)
 		if status != gosnmp.NoError {
-			setReadViewError(&reply, request, status, index)
+			t.setReadError(&reply, request, status, index)
 			break
 		}
 		reply.Variables = append(reply.Variables, value)
@@ -162,13 +190,23 @@ func (t *SubAgent) serveReadView(request *gosnmp.SnmpPacket, view ReadView) (*go
 	return &reply, nil
 }
 
-func setReadViewError(reply, request *gosnmp.SnmpPacket, status gosnmp.SNMPError, index int) {
+// index is the zero-based position in the original request, even for bulk
+// repetitions. Only a failed read needs a one-based error index.
+func (t *SubAgent) setReadError(reply, request *gosnmp.SnmpPacket, status gosnmp.SNMPError, index int) {
+	// GoSNMP's uint8 ErrorIndex cannot represent a later failure.
+	// Ask the manager to split the request instead of wrapping to zero.
+	if index >= math.MaxUint8 && status != gosnmp.TooBig {
+		if t.Logger != nil {
+			t.Logger.Warnf("Cannot encode %s at binding %d of request %d, returning tooBig", status, index+1, request.RequestID)
+		}
+		status = gosnmp.TooBig
+	}
+	if status == gosnmp.TooBig {
+		setTooBig(reply, request)
+		return
+	}
 	reply.Error, reply.ErrorIndex = status, uint8(index+1)
 	reply.Variables = request.Variables
-	if status == gosnmp.TooBig {
-		reply.ErrorIndex = 0
-		reply.Variables = nil
-	}
 }
 
 func (t *SubAgent) checkPermission(whichPDU *PDUValueControlItem, request *gosnmp.SnmpPacket) PermissionAllowance {
@@ -326,9 +364,6 @@ func (t *SubAgent) getException(name string, request *gosnmp.SnmpPacket) gosnmp.
 
 func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
-	t.Logger.Debugf("before copy: %v...After copy:%v",
-		i.SecurityParameters.(*gosnmp.UsmSecurityParameters),
-		ret.SecurityParameters.(*gosnmp.UsmSecurityParameters))
 	ret.PDUType = gosnmp.GetResponse
 	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
 	ret.Variables = []gosnmp.SnmpPDU{}
@@ -354,9 +389,7 @@ func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 			value, ret.Error = t.getForPDUValueControlResult(item, i)
 		}
 		if ret.Error != gosnmp.NoError {
-			// A failed GET echoes the request bindings and uses a one-based index.
-			ret.ErrorIndex = uint8(id + 1)
-			ret.Variables = i.Variables
+			t.setReadError(&ret, i, ret.Error, id)
 			return &ret, nil
 		}
 		ret.Variables = append(ret.Variables, value)
@@ -404,8 +437,9 @@ func (t *SubAgent) serveTrap(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)) (*gosnmp.SnmpPacket, error) {
 	ret := copySnmpPacket(i)
 	ret.PDUType = gosnmp.GetResponse
+	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
 	ret.Variables = []gosnmp.SnmpPDU{}
-	remaining := t.master.bulkResponseLimit(i)
+	remaining := t.master.readResponseLimit(i)
 	if next == nil {
 		next = func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
 			for item := t.getNextWalkable(name); item != nil; item = t.getNextWalkable(item.OID) {
@@ -425,7 +459,7 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next func(string) (
 	appendNext := func(name string, index int) bool {
 		v, status := next(name)
 		if status != gosnmp.NoError {
-			setReadViewError(&ret, i, status, index)
+			t.setReadError(&ret, i, status, index)
 			return false
 		}
 		remaining -= minBindingBytes(v)
@@ -472,6 +506,7 @@ func (t *SubAgent) serveGetNextRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
 
 	ret.PDUType = gosnmp.GetResponse
+	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
 	ret.Variables = []gosnmp.SnmpPDU{}
 	// RFC 3416 §4.2.2: every varbind is answered independently, with the
 	// first walkable OID that follows its own name.
@@ -484,9 +519,9 @@ func (t *SubAgent) serveGetNextRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket
 			continue
 		}
 		ctl, snmperr := t.getForPDUValueControlResult(item, i)
-		if snmperr != gosnmp.NoError && ret.Error == gosnmp.NoError {
-			ret.Error = snmperr
-			ret.ErrorIndex = uint8(index + 1)
+		if snmperr != gosnmp.NoError {
+			t.setReadError(&ret, i, snmperr, index)
+			return &ret, nil
 		}
 		t.Logger.Debugf("getnext: append oid=%v. result=%v err=%v", item.OID, ctl, snmperr)
 		ret.Variables = append(ret.Variables, ctl)
