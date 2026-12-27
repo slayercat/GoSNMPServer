@@ -135,8 +135,10 @@ registrations are rejected. SET and traps use the static handlers.
 To regenerate the entire registered list, set `SubAgent.OIDsGenerator` and
 call `sub.SyncConfig()` on updates. The server also calls it at startup.
 `OIDsSyncOnWalkStart` enables a refresh before each nonempty read because
-SNMP has no explicit walk-start signal. For large tables, publishing changes
-with `Replace` avoids rebuilding the list on each request.
+SNMP has no explicit walk-start signal. A failed refresh keeps the last
+valid list, including an empty list. `SyncConfig` reports the error. For
+large tables, publishing changes with `Replace` avoids rebuilding the list
+on each request.
 
 Thanks
 -----

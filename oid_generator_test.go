@@ -93,3 +93,56 @@ func TestGeneratedOIDsExplicitRefresh(t *testing.T) {
 	require.Equal(t, 2, next.Variables[0].Value)
 	require.Equal(t, gosnmp.EndOfMibView, next.Variables[1].Type)
 }
+
+func TestGeneratedOIDsFailedRefresh(t *testing.T) {
+	version := 0
+	sub := &SubAgent{OIDsSyncOnWalkStart: true, OIDsGenerator: func() ([]*PDUValueControlItem, error) {
+		switch version {
+		case 0:
+			return nil, errors.New("unavailable")
+		case 2:
+			panic("interrupted")
+		case 4:
+			return nil, nil
+		}
+		return []*PDUValueControlItem{integerItem("1.2.1", version)}, nil
+	}}
+	req := readPacket(gosnmp.GetRequest, "1.2.1")
+	// A failed first read has no last good table to fall back on.
+	first, err := sub.Serve(req)
+	require.NoError(t, err)
+	require.Equal(t, gosnmp.GenErr, first.Error)
+	require.Equal(t, uint8(1), first.ErrorIndex)
+	for version = 1; version <= 3; version++ {
+		want := version
+		if version == 2 {
+			require.ErrorContains(t, sub.SyncConfig(), "interrupted")
+			want = 1
+		}
+		reply, err := sub.Serve(req)
+		require.NoError(t, err)
+		require.Equal(t, gosnmp.NoError, reply.Error)
+		require.Equal(t, want, reply.Variables[0].Value)
+	}
+	// A successfully published empty table is also a valid fallback.
+	version = 4
+	require.NoError(t, sub.SyncConfig())
+	version = 0
+	empty, err := sub.Serve(req)
+	require.NoError(t, err)
+	require.Equal(t, gosnmp.NoError, empty.Error)
+	require.Equal(t, gosnmp.NoSuchObject, empty.Variables[0].Type)
+}
+
+func TestGeneratedOIDsConcurrentReaders(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto=%t", auto), func(t *testing.T) {
+			version := 0
+			sub := &SubAgent{OIDsSyncOnWalkStart: auto, OIDsGenerator: func() ([]*PDUValueControlItem, error) {
+				version++
+				return []*PDUValueControlItem{integerItem("1.2.1", version), integerItem("1.2.2", version)}, nil
+			}}
+			checkConcurrentSnapshots(t, sub, sub.SyncConfig)
+		})
+	}
+}

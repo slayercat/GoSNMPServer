@@ -66,15 +66,26 @@ func (t *SubAgent) SyncConfig() error {
 	return err
 }
 
+func (t *SubAgent) generateOIDs() (items []*PDUValueControlItem, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = errors.Errorf("generator panicked: %v", v)
+		}
+	}()
+	return t.OIDsGenerator()
+}
+
+// All publishers hold refreshLock. On failure return the last successful
+// index, which may itself be an empty table. Nil means none was published.
 func (t *SubAgent) refresh() (*oidIndex, error) {
 	t.refreshLock.Lock()
 	defer t.refreshLock.Unlock()
 
 	var items []*PDUValueControlItem
 	if t.OIDsGenerator != nil {
-		generated, err := t.OIDsGenerator()
+		generated, err := t.generateOIDs()
 		if err != nil {
-			return nil, errors.Wrap(err, "generate OIDs")
+			return t.index, errors.Wrap(err, "generate OIDs")
 		}
 		items = generated
 	} else {
@@ -82,7 +93,7 @@ func (t *SubAgent) refresh() (*oidIndex, error) {
 	}
 	idx, err := buildOIDIndex(items, t.OIDsGenerator != nil)
 	if err != nil {
-		return nil, err
+		return t.index, err
 	}
 	oids := make([]*PDUValueControlItem, len(idx.entries))
 	for i, entry := range idx.entries {
@@ -115,10 +126,13 @@ func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 			var err error
 			idx, err = t.refresh()
 			if err != nil && t.Logger != nil {
-				t.Logger.Warnf("Keeping previous OIDs after refresh failed: %v", err)
+				t.Logger.Warnf("Cannot refresh OIDs: %v", err)
 			}
-		}
-		if idx == nil {
+			if idx == nil {
+				// A view with no resolver reports genErr at the first lookup.
+				return t.serveReadView(i, ReadView{})
+			}
+		} else {
 			idx = t.currentIndex()
 		}
 		if t.OIDsGenerator != nil || idx.hasSubtrees {

@@ -153,12 +153,20 @@ func TestDynamicTableGetterFailure(t *testing.T) {
 
 func TestDynamicTableConcurrentReaders(t *testing.T) {
 	var table DynamicTable
-	update := func(i int) error {
-		return table.Replace([]*PDUValueControlItem{integerItem("1.2.1", i), integerItem("1.2.2", i)})
-	}
-	require.NoError(t, update(1))
+	version := 0
+	sub := &SubAgent{OpenReadView: table.OpenReadView}
+	checkConcurrentSnapshots(t, sub, func() error {
+		version++
+		return table.Replace([]*PDUValueControlItem{integerItem("1.2.1", version), integerItem("1.2.2", version)})
+	})
+}
+
+// Each publication gives both OIDs the same version. A reply must never
+// combine the first OID from one publication with the second from another.
+func checkConcurrentSnapshots(t *testing.T, sub *SubAgent, update func() error) {
+	t.Helper()
+	require.NoError(t, update())
 	req := readPacket(gosnmp.GetRequest, "1.2.1", "1.2.2")
-	sub := SubAgent{OpenReadView: table.OpenReadView}
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -173,8 +181,8 @@ func TestDynamicTableConcurrentReaders(t *testing.T) {
 			}
 		}()
 	}
-	for n := 2; n < 202; n++ {
-		require.NoError(t, update(n))
+	defer wg.Wait()
+	for n := 0; n < 200; n++ {
+		require.NoError(t, update())
 	}
-	wg.Wait()
 }
