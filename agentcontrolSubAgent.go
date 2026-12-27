@@ -20,12 +20,22 @@ type SubAgent struct {
 	// OIDs for Read/Write actions
 	OIDs []*PDUValueControlItem
 
+	// OIDsGenerator supplies the complete OID list when SyncConfig runs.
+	// A failed refresh leaves the last valid list in service.
+	OIDsGenerator func() ([]*PDUValueControlItem, error)
+
+	// OIDsSyncOnWalkStart refreshes generated OIDs before a nonempty read.
+	// Walks have no explicit start marker, so each GET, GETNEXT and
+	// GETBULK refreshes once. Leave false for application-driven updates.
+	OIDsSyncOnWalkStart bool
+
 	// OpenReadView replaces all static OID lookups for a nonempty GET,
 	// GETNEXT or GETBULK after routing. Treat the request as read-only.
 	// The view decides which objects are visible. Each request in a walk
 	// opens its own view. SET and trap handling still use OIDs.
 	OpenReadView func(*gosnmp.SnmpPacket) ReadView
 
+	refreshLock       sync.Mutex
 	oidLock           sync.Mutex
 	instancesByObject map[string][]*PDUValueControlItem
 
@@ -51,15 +61,35 @@ type ReadView struct {
 	Close func()
 }
 
+// SyncConfig validates a complete set of handlers before publishing it.
+// Readers continue to use the previous set while a generator runs.
 func (t *SubAgent) SyncConfig() error {
+	t.refreshLock.Lock()
+	defer t.refreshLock.Unlock()
 
-	t.oidLock.Lock()
-	defer t.oidLock.Unlock()
-
-	t.Logger.Debugf("Total OIDs of %v: %v", t.CommunityIDs, len(t.OIDs))
+	var oids []*PDUValueControlItem
+	if t.OIDsGenerator != nil {
+		generated, err := t.OIDsGenerator()
+		if err != nil {
+			return errors.Wrap(err, "generate OIDs")
+		}
+		// A generator may reuse its slice and descriptors between calls.
+		oids = make([]*PDUValueControlItem, len(generated))
+		for i, item := range generated {
+			if item != nil {
+				clone := *item
+				oids[i] = &clone
+			}
+		}
+	} else {
+		oids = append([]*PDUValueControlItem(nil), t.OIDs...)
+	}
 
 	objects := make(map[string][]*PDUValueControlItem)
-	for _, oid := range t.OIDs {
+	for _, oid := range oids {
+		if oid == nil {
+			return fmt.Errorf("nil OID entry")
+		}
 		if err := VerifyOid(oid.OID); err != nil {
 			return err
 		}
@@ -77,33 +107,37 @@ func (t *SubAgent) SyncConfig() error {
 		}
 	}
 
-	if len(t.OIDs) < 2 {
-		t.instancesByObject = objects
-		return nil
-	}
-
-	sort.Sort(byOID(t.OIDs))
-	for id, each := range t.OIDs {
-		t.Logger.Infof("OIDs of %v: %v", t.CommunityIDs, each.OID)
-		if id != 0 && t.OIDs[id].OID == t.OIDs[id-1].OID {
-			return fmt.Errorf("community %v: meet duplicate oid %v", t.CommunityIDs, each.OID)
+	sort.Sort(byOID(oids))
+	for id := range oids {
+		if id != 0 && oids[id].OID == oids[id-1].OID {
+			return fmt.Errorf("community %v: meet duplicate oid %v", t.CommunityIDs, oids[id].OID)
 		}
 	}
 
-	t.instancesByObject = objects
-	t.OIDs[0].id = 0
-	for i := 1; i < len(t.OIDs); i++ {
-		t.OIDs[i-1].nextPDU = t.OIDs[i]
-		t.OIDs[i].id = i
+	t.oidLock.Lock()
+	defer t.oidLock.Unlock()
+	for i, item := range oids {
+		item.id = i
+		item.nextPDU = nil
+		if i+1 < len(oids) {
+			item.nextPDU = oids[i+1]
+		}
 	}
-
+	t.OIDs = oids
+	t.instancesByObject = objects
 	return nil
-
 }
 
 func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	if t.OpenReadView != nil && len(i.Variables) != 0 && isReadRequest(i.PDUType) {
-		return t.serveReadView(i, t.OpenReadView(i))
+	if len(i.Variables) != 0 && isReadRequest(i.PDUType) {
+		if t.OpenReadView != nil {
+			return t.serveReadView(i, t.OpenReadView(i))
+		}
+		if t.OIDsGenerator != nil && t.OIDsSyncOnWalkStart {
+			if err := t.SyncConfig(); err != nil && t.Logger != nil {
+				t.Logger.Warnf("Keeping previous OIDs after refresh failed: %v", err)
+			}
+		}
 	}
 	switch i.PDUType {
 	case gosnmp.GetRequest:

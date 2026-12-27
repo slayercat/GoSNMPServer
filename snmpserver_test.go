@@ -491,6 +491,48 @@ func (suite *ServerTests) TestGetSetOids() {
 	<-stopWaitChain
 }
 
+func (suite *ServerTests) TestGetWalkGeneratorOids() {
+	master := MasterAgent{
+		Logger: suite.Logger,
+		SubAgents: []*SubAgent{{
+			CommunityIDs: []string{"public"},
+			OIDsGenerator: func() ([]*PDUValueControlItem, error) {
+				return suite.getTestGetSetOIDS(), nil
+			},
+			OIDsSyncOnWalkStart: true,
+		}},
+	}
+	shandle := NewSNMPServer(master)
+	suite.Require().NoError(shandle.ListenUDP("udp4", "127.0.0.1:0"))
+	done := make(chan error, 1)
+	go func() { done <- shandle.ServeForever() }()
+	defer func() {
+		shandle.Shutdown()
+		suite.Require().NoError(<-done)
+	}()
+
+	serverAddress := shandle.Address().(*net.UDPAddr)
+	suite.Run("SNMPGetNext", func() {
+		result, err := getCmdOutput("snmpgetnext", "-v2c", "-c", "public",
+			serverAddress.String(), "1")
+		if err != nil {
+			suite.T().Errorf("cmd meet error: %+v", err)
+		}
+		lines := bytes.Split(bytes.TrimSpace(result), []byte("\n"))
+		assert.NotEqual(suite.T(), []byte{}, result, "data SNMPGetNext gets: \n%v", string(result))
+		assert.Equalf(suite.T(), 1, len(lines), "data SNMPGetNext gets: \n%v", string(result))
+	})
+	suite.Run("SNMPWalk", func() {
+		result, err := getCmdOutput("snmpwalk", "-v2c", "-c", "public",
+			serverAddress.String(), "1")
+		if err != nil {
+			suite.T().Errorf("cmd meet error: %+v", err)
+		}
+		lines := bytes.Split(bytes.TrimSpace(result), []byte("\n"))
+		assert.Equalf(suite.T(), len(suite.getTestGetSetOIDS())+1, len(lines), "data snmpwalk gets: \n%v", string(result))
+	})
+}
+
 func (suite *ServerTests) getTestGetSetOIDS() []*PDUValueControlItem {
 	baseTestSuite := suite
 	return []*PDUValueControlItem{
