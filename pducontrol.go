@@ -39,6 +39,11 @@ type FuncPDUControlGet func() (value interface{}, err error)
 // FuncPDUControlSet will be called on set value
 type FuncPDUControlSet func(value interface{}) error
 
+// FuncPDUControlDynamicSubtree supplies complete instance OIDs below a root.
+// A nil or empty list, or ErrNoData, represents an empty subtree. Other
+// errors fail the binding that first needs the subtree.
+type FuncPDUControlDynamicSubtree func() (oids *[]*PDUValueControlItem, err error)
+
 // PDUValueControlItem describe the action of get / set / walk in pdu tree
 type PDUValueControlItem struct {
 	// OID controls which OID does this PDUValue works
@@ -68,6 +73,16 @@ type PDUValueControlItem struct {
 	OnSet FuncPDUControlSet
 	// OnTrap will be called on TRAP.
 	OnTrap FuncPDUControlTrap
+	// OnDynamicSubtree generates read-only descendants on first access,
+	// at most once per request. The server sorts and indexes a copy.
+	// OnCheckPermission and NonWalkable on the root apply to the subtree.
+	OnDynamicSubtree FuncPDUControlDynamicSubtree
+
+	// DynamicTable mounts a pre-indexed table below OID. Alternatively use
+	// OnDynamicSubtree for on-demand generation. Each root exclusively owns
+	// its descendants. Register ordinary static objects outside its prefix.
+	DynamicTable *DynamicTable
+
 	//////////// For human document
 
 	//Document for this PDU Item. ignored by the program.
@@ -125,20 +140,6 @@ func Asn1OpaqueFloatWrap(i float32) interface{}   { return i }
 func Asn1OpaqueDoubleUnwrap(i interface{}) float64 { return i.(float64) }
 func Asn1OpaqueDoubleWrap(i float64) interface{}   { return i }
 
-type byOID []*PDUValueControlItem
-
-func (x byOID) Len() int {
-	return len(x)
-}
-
-func (x byOID) Less(i, j int) bool {
-	bsi := oidToByteString(x[i].OID)
-	bsj := oidToByteString(x[j].OID)
-	//  oidToByteString(x[i].OID) < oidToByteString(x[j].OID)
-	return compareByteString(bsi, bsj) == ByteStringCompareResultLessThen
-
-}
-
-func (x byOID) Swap(i, j int) {
-	x[i], x[j] = x[j], x[i]
+func (item *PDUValueControlItem) isSubtree() bool {
+	return item.OnDynamicSubtree != nil || item.DynamicTable != nil
 }

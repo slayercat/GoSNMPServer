@@ -73,7 +73,10 @@ func TestDynamicTableOrderingAndVisibility(t *testing.T) {
 		require.Equal(t, "ops", context)
 		return PermissionAllowanceDenied
 	}
-	hidden.OnGet = func() (interface{}, error) { t.Fatal("denied getter called"); return nil, nil }
+	hidden.OnGet = func() (interface{}, error) {
+		t.Fatal("denied getter called")
+		return nil, nil
+	}
 	direct := integerItem("1.2.2.0", 2)
 	direct.NonWalkable = true
 	ip := integerItem(column+".192.0.2.1", 3)

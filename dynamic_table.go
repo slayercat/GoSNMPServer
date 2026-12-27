@@ -1,6 +1,7 @@
 package GoSNMPServer
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/gosnmp/gosnmp"
@@ -31,6 +32,9 @@ func (t *DynamicTable) Replace(items []*PDUValueControlItem, objects ...string) 
 	if err != nil {
 		return err
 	}
+	if idx.hasSubtrees {
+		return fmt.Errorf("a dynamic table requires concrete instances")
+	}
 	for _, object := range objects {
 		key, err := oidKey(object)
 		if err != nil {
@@ -47,48 +51,14 @@ func (t *DynamicTable) Replace(items []*PDUValueControlItem, objects ...string) 
 // OpenReadView pins the current snapshot until the view is released. No table
 // lock is held while invoking callbacks or encoding the response.
 func (t *DynamicTable) OpenReadView(request *gosnmp.SnmpPacket) ReadView {
+	return t.snapshot().openReadView(request, nil)
+}
+
+func (t *DynamicTable) snapshot() *oidIndex {
 	t.mu.RLock()
-	idx := t.index
-	t.mu.RUnlock()
-	if idx == nil {
-		idx = &oidIndex{}
+	defer t.mu.RUnlock()
+	if t.index == nil {
+		return &oidIndex{}
 	}
-	return idx.openReadView(request)
-}
-
-type oidReader struct {
-	index   *oidIndex
-	request *gosnmp.SnmpPacket
-}
-
-func (idx *oidIndex) openReadView(request *gosnmp.SnmpPacket) ReadView {
-	r := &oidReader{index: idx, request: request}
-	return ReadView{Get: r.get, Next: r.next}
-}
-
-func (r *oidReader) get(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-	key, err := oidKey(name)
-	if err != nil {
-		return gosnmp.SnmpPDU{}, gosnmp.GenErr
-	}
-	item := r.index.exact(key)
-	if item == nil || item.OnGet == nil || checkPermission(item, r.request) != PermissionAllowanceAllowed {
-		return r.index.miss(name, key, r.request), gosnmp.NoError
-	}
-	return readValue(item, true)
-}
-
-func (r *oidReader) next(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-	key, err := oidKey(name)
-	if err != nil {
-		return gosnmp.SnmpPDU{}, gosnmp.GenErr
-	}
-	for i := r.index.firstAfter(key); i < len(r.index.entries); i++ {
-		item := r.index.entries[i].item
-		if item.NonWalkable || item.OnGet == nil || checkPermission(item, r.request) != PermissionAllowanceAllowed {
-			continue
-		}
-		return readValue(item, true)
-	}
-	return gosnmp.SnmpPDU{Name: name, Type: gosnmp.EndOfMibView}, gosnmp.NoError
+	return t.index
 }

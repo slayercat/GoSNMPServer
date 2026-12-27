@@ -6,11 +6,13 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gosnmp/gosnmp"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -742,4 +744,78 @@ func responseOIDs(result []byte) []string {
 		oids = append(oids, string(bytes.SplitN(line, []byte(" = "), 2)[0]))
 	}
 	return oids
+}
+
+// Exercise the populated and empty subtrees from #47 over UDP. Walk past
+// both roots and also start a walk inside the first one.
+func TestDynamicSubtreeWalkUDP(t *testing.T) {
+	const (
+		root   = ".1.2.3.14"
+		column = root + ".1"
+		last   = ".1.2.4.2.0"
+	)
+	children := []*PDUValueControlItem{}
+	for _, n := range []string{"3", "1", "2"} {
+		value := n
+		children = append(children, &PDUValueControlItem{
+			OID: column + "." + value, Type: gosnmp.OctetString,
+			OnGet: func() (interface{}, error) { return value, nil },
+		})
+	}
+	LinkOIDs(children)
+	agent := &SubAgent{CommunityIDs: []string{"public"}, OIDs: []*PDUValueControlItem{
+		integerItem(".1.2.3.13", 13),
+		{OID: root, Type: gosnmp.NoSuchObject, OnDynamicSubtree: func() (*[]*PDUValueControlItem, error) {
+			return &children, nil
+		}},
+		{OID: ".1.2.3.15", OnDynamicSubtree: func() (*[]*PDUValueControlItem, error) {
+			return nil, ErrNoData
+		}},
+		integerItem(last, 42),
+	}}
+	srv := NewSNMPServer(MasterAgent{SubAgents: []*SubAgent{agent}})
+	require.NoError(t, srv.ListenUDP("udp4", "127.0.0.1:0"))
+	done := make(chan error, 1)
+	go func() { done <- srv.ServeForever() }()
+	defer func() {
+		srv.Shutdown()
+		require.NoError(t, <-done)
+	}()
+
+	addr := srv.Address().(*net.UDPAddr)
+	client := &gosnmp.GoSNMP{Target: addr.IP.String(), Port: uint16(addr.Port), Community: "public", Version: gosnmp.Version2c, Timeout: 2 * time.Second}
+	require.NoError(t, client.Connect())
+	defer client.Conn.Close()
+
+	got, err := client.Get([]string{root, column, column + ".2"})
+	require.NoError(t, err)
+	require.Equal(t, gosnmp.NoError, got.Error)
+	require.Len(t, got.Variables, 3)
+	require.Equal(t, gosnmp.NoSuchObject, got.Variables[0].Type)
+	require.Equal(t, gosnmp.NoSuchInstance, got.Variables[1].Type)
+	require.Equal(t, []byte("2"), got.Variables[2].Value)
+
+	rows := []string{column + ".1", column + ".2", column + ".3"}
+	all := []string{".1.2.3.13", rows[0], rows[1], rows[2], last}
+	for _, prefix := range []string{".1.2", root, column} {
+		want := rows
+		if prefix == ".1.2" {
+			want = all
+		}
+		walk, err := client.WalkAll(prefix)
+		require.NoError(t, err)
+		require.Equal(t, want, bindingNames(walk))
+		for _, size := range []uint32{1, 10} {
+			client.MaxRepetitions = size
+			bulk, err := client.BulkWalkAll(prefix)
+			require.NoError(t, err)
+			require.Equal(t, want, bindingNames(bulk))
+		}
+	}
+	// Non-repeaters are GETNEXT operations even for exact instance names.
+	next, err := client.GetBulk(rows, 3, 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{rows[1], rows[2], last}, bindingNames(next.Variables))
+	require.Same(t, children[1], agent.NextPDU(children[0], 0))
+	require.Nil(t, agent.NextPDU(children[2], 0))
 }

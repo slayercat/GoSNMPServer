@@ -33,8 +33,10 @@ type oidEntry struct {
 // An index is immutable after publication. A request keeps one pointer to it,
 // so replacing the current index cannot change a later binding in the request.
 type oidIndex struct {
-	entries []oidEntry
-	objects map[string][]*PDUValueControlItem
+	entries     []oidEntry
+	objects     map[string][]*PDUValueControlItem
+	hasSubtrees bool
+	tables      []*PDUValueControlItem
 }
 
 func buildOIDIndex(items []*PDUValueControlItem, copyItems bool) (*oidIndex, error) {
@@ -53,6 +55,22 @@ func buildOIDIndex(items []*PDUValueControlItem, copyItems bool) (*oidIndex, err
 			return nil, err
 		}
 		idx.entries[i] = oidEntry{key: key, item: item}
+		if item.isSubtree() {
+			if item.DynamicTable != nil && item.OnDynamicSubtree != nil {
+				return nil, fmt.Errorf("subtree %q has two providers", item.OID)
+			}
+			if item.OnGet != nil || item.OnSet != nil || item.OnTrap != nil || item.ObjectOID != "" {
+				return nil, fmt.Errorf("subtree root %q cannot also be an instance", item.OID)
+			}
+			idx.hasSubtrees = true
+			if item.DynamicTable != nil {
+				if err := item.DynamicTable.snapshot().validateRange(idx.entries[i]); err != nil {
+					return nil, err
+				}
+				idx.tables = append(idx.tables, item)
+			}
+			continue
+		}
 		object := key[:len(key)-4]
 		if item.ObjectOID != "" {
 			object, err = oidKey(item.ObjectOID)
@@ -69,8 +87,12 @@ func buildOIDIndex(items []*PDUValueControlItem, copyItems bool) (*oidIndex, err
 	}
 	sort.Slice(idx.entries, func(i, j int) bool { return idx.entries[i].key < idx.entries[j].key })
 	for i := 1; i < len(idx.entries); i++ {
-		if idx.entries[i-1].key == idx.entries[i].key {
-			return nil, fmt.Errorf("duplicate OID %q", idx.entries[i].item.OID)
+		prev, cur := idx.entries[i-1], idx.entries[i]
+		if prev.key == cur.key {
+			return nil, fmt.Errorf("duplicate OID %q", cur.item.OID)
+		}
+		if prev.item.isSubtree() && strings.HasPrefix(cur.key, prev.key) {
+			return nil, fmt.Errorf("OID %q overlaps subtree %q", cur.item.OID, prev.item.OID)
 		}
 	}
 	return idx, nil
@@ -89,14 +111,14 @@ func (idx *oidIndex) exact(key string) *PDUValueControlItem {
 
 // A miss is a missing instance only if the object is visible to this request.
 // An explicitly declared column stays visible even when its last row is gone.
-func (idx *oidIndex) miss(name, key string, req *gosnmp.SnmpPacket) gosnmp.SnmpPDU {
+func (idx *oidIndex) miss(name, key string, req *gosnmp.SnmpPacket, denied *PDUValueControlItem) gosnmp.SnmpPDU {
 	for len(key) > 0 {
 		if items, known := idx.objects[key]; known {
 			if len(items) == 0 {
 				return gosnmp.SnmpPDU{Name: name, Type: gosnmp.NoSuchInstance}
 			}
 			for _, item := range items {
-				if checkPermission(item, req) == PermissionAllowanceAllowed {
+				if item != denied && checkPermission(item, req) == PermissionAllowanceAllowed {
 					return gosnmp.SnmpPDU{Name: name, Type: gosnmp.NoSuchInstance}
 				}
 			}
@@ -104,4 +126,27 @@ func (idx *oidIndex) miss(name, key string, req *gosnmp.SnmpPacket) gosnmp.SnmpP
 		key = key[:len(key)-4]
 	}
 	return gosnmp.SnmpPDU{Name: name, Type: gosnmp.NoSuchObject}
+}
+
+// LinkOIDs sorts a caller-owned list and links it for NextPDU. It is optional
+// for OnDynamicSubtree. Do not use it to modify a list currently in service.
+func LinkOIDs(items []*PDUValueControlItem) {
+	idx, err := buildOIDIndex(items, false)
+	if err != nil {
+		return
+	}
+	for i, entry := range idx.entries {
+		items[i] = entry.item
+	}
+	linkSortedOIDs(items)
+}
+
+func linkSortedOIDs(items []*PDUValueControlItem) {
+	for i, item := range items {
+		item.id = i
+		item.nextPDU = nil
+		if i+1 < len(items) {
+			item.nextPDU = items[i+1]
+		}
+	}
 }

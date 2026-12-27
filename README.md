@@ -87,6 +87,57 @@ Supports Types:  See RFC-2578 FOR SMI
 
 Could use wrap function for detect type error. See `GoSNMPServer.Asn1IntegerWrap` / `GoSNMPServer.Asn1IntegerUnwrap` and so on.
 
+Dynamic OIDs and subtrees
+-----
+For a table that grows or shrinks while the agent is running, publish a
+complete set of instances with `DynamicTable.Replace`. The
+[connection table example](examples/dynamic-connections) includes a local
+UDP server and a walk command.
+
+```go
+table := GoSNMPServer.NewDynamicTable()
+sub := &GoSNMPServer.SubAgent{
+    CommunityIDs: []string{"public"},
+    OpenReadView: table.OpenReadView,
+}
+
+// Call again when connections change. Keep each connection's row ID stable.
+if err := table.Replace(items); err != nil {
+    return err // The previous snapshot remains available.
+}
+```
+
+Each nonempty GET, GETNEXT or GETBULK uses one snapshot. A walk may span
+several requests. Capture immutable values in the getters if they must reflect
+the same instant. Pass additional object OIDs to `Replace` to keep public
+columns visible even with no instances.
+
+`OpenReadView` takes over all reads for the sub-agent. To serve a table
+alongside static handlers, leave that field unset and mount the table on an
+exclusive prefix in `OIDs`.
+
+```go
+sub.OpenReadView = nil
+sub.OIDs = []*GoSNMPServer.PDUValueControlItem{
+    staticBefore,
+    {OID: "1.3.6.1.4.1.32473.31", DynamicTable: table},
+    staticAfter,
+}
+```
+
+Use full instance OIDs below the prefix. An alternative for data generated
+on demand is an `OnDynamicSubtree` callback on the root. It runs at most once
+per request, on first access. It can return an empty list or `ErrNoData` to
+continue walking at the next sibling. Root and row permissions both apply.
+Subtree providers return concrete instances. Nested providers and overlapping
+registrations are rejected. SET and traps use the static handlers.
+
+To regenerate the entire registered list, set `SubAgent.OIDsGenerator` and
+call `sub.SyncConfig()` on updates. The server also calls it at startup.
+`OIDsSyncOnWalkStart` enables a refresh before each nonempty read because
+SNMP has no explicit walk-start signal. For large tables, publishing changes
+with `Replace` avoids rebuilding the list on each request.
+
 Thanks
 -----
 This library is based on **[soniah/gosnmp](https://github.com/soniah/gosnmp)** for encoder / decoders. 

@@ -91,13 +91,7 @@ func (t *SubAgent) refresh() (*oidIndex, error) {
 
 	t.oidLock.Lock()
 	defer t.oidLock.Unlock()
-	for i, item := range oids {
-		item.id = i
-		item.nextPDU = nil
-		if i+1 < len(oids) {
-			item.nextPDU = oids[i+1]
-		}
-	}
+	linkSortedOIDs(oids)
 	t.OIDs, t.index = oids, idx
 	return idx, nil
 }
@@ -116,16 +110,19 @@ func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 		if t.OpenReadView != nil {
 			return t.serveReadView(i, t.OpenReadView(i))
 		}
-		idx := t.currentIndex()
+		var idx *oidIndex
 		if t.OIDsGenerator != nil && t.OIDsSyncOnWalkStart {
-			if refreshed, err := t.refresh(); err == nil {
-				idx = refreshed
-			} else if t.Logger != nil {
+			var err error
+			idx, err = t.refresh()
+			if err != nil && t.Logger != nil {
 				t.Logger.Warnf("Keeping previous OIDs after refresh failed: %v", err)
 			}
 		}
-		if t.OIDsGenerator != nil {
-			return t.serveReadView(i, idx.openReadView(i))
+		if idx == nil {
+			idx = t.currentIndex()
+		}
+		if t.OIDsGenerator != nil || idx.hasSubtrees {
+			return t.serveReadView(i, idx.openReadView(i, t.Logger))
 		}
 		return t.serveRead(i, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
 			return t.lookupStatic(idx, i, name)
@@ -361,7 +358,7 @@ func (t *SubAgent) lookupStatic(idx *oidIndex, req *gosnmp.SnmpPacket, name stri
 			if req.Version == gosnmp.Version1 {
 				return gosnmp.SnmpPDU{}, gosnmp.NoSuchName
 			}
-			return idx.miss(name, key, req), gosnmp.NoError
+			return idx.miss(name, key, req, nil), gosnmp.NoError
 		}
 		if checkPermission(item, req) != PermissionAllowanceAllowed {
 			return gosnmp.SnmpPDU{}, gosnmp.NoAccess
