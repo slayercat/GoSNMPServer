@@ -83,6 +83,18 @@ NoSuchInstance for a GET miss, or with EndOfMibView at the end of a walk.
 Return gosnmp.GenErr for a backend failure. Close runs before encoding, so
 copy values that would become invalid when you release the snapshot.
 
+For a complete handler registry, set SubAgent.OIDsGenerator and call
+sub.SyncConfig when registrations change. The server calls it at startup.
+A successful call publishes the handlers together. A failed call leaves the
+previous registry in service. To combine a DynamicTable with registered
+objects, mount it on a PDUValueControlItem and leave OpenReadView unset.
+
+If OpenReadView and OIDsGenerator are both set, the view owns every read.
+A miss or error ends that lookup. SyncConfig still loads the generated
+SET, Trap and Inform handlers. The deprecated OIDsSyncOnWalkStart flag is
+ignored in this combination. Without a custom view, that flag generates a
+read-only snapshot per nonempty request and leaves registrations unchanged.
+
 Successful reads may contain more than 255 bindings. GoSNMP stores ErrorIndex
 in a uint8. If a read fails at binding 256 or later, the server logs the
 position and returns tooBig with index zero so the caller can retry in

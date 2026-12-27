@@ -51,7 +51,8 @@ func (t *DynamicTable) Replace(items []*PDUValueControlItem, objects ...string) 
 // OpenReadView pins the current snapshot until the view is released. No table
 // lock is held while invoking callbacks or encoding the response.
 func (t *DynamicTable) OpenReadView(request *gosnmp.SnmpPacket) ReadView {
-	return t.snapshot().openReadView(request, nil)
+	reader := t.snapshot().reader(request, nil)
+	return reader.view()
 }
 
 func (t *DynamicTable) snapshot() *oidIndex {

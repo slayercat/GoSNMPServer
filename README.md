@@ -130,15 +130,46 @@ on demand is an `OnDynamicSubtree` callback on the root. It runs at most once
 per request, on first access. It can return an empty list or `ErrNoData` to
 continue walking at the next sibling. Root and row permissions both apply.
 Subtree providers return concrete instances. Nested providers and overlapping
-registrations are rejected. SET and traps use the static handlers.
+registrations are rejected. Only the registered handlers serve SET, Trap
+and Inform.
 
-To regenerate the entire registered list, set `SubAgent.OIDsGenerator` and
-call `sub.SyncConfig()` on updates. The server also calls it at startup.
-`OIDsSyncOnWalkStart` enables a refresh before each nonempty read because
-SNMP has no explicit walk-start signal. A failed refresh keeps the last
-valid list, including an empty list. `SyncConfig` reports the error. For
-large tables, publishing changes with `Replace` avoids rebuilding the list
-on each request.
+### Updating registered handlers
+
+Set `SubAgent.OIDsGenerator` to build the entire handler list. The server
+calls `sub.SyncConfig()` at startup. Call it again when the registrations
+change. Generation and validation happen before publication. On failure,
+`SyncConfig` returns an error and leaves the previous handlers in service.
+
+| Configuration | Nonempty GET, GETNEXT and GETBULK | SET, Trap and Inform |
+| --- | --- | --- |
+| `OIDs` | Registered handlers and mounted subtrees | Registered handlers |
+| `OIDsGenerator` | Latest successful registration, including any subtrees | Latest successful registration |
+| `OpenReadView` with either source | The custom view owns every binding, even on a miss or error | Latest successful registration |
+
+An explicit `OpenReadView` still allows `SyncConfig` to load generated write
+and notification handlers. Returning a missing object from the view never
+triggers another lookup in the registry.
+
+Registered GET and GETNEXT handlers have the same behavior whether listed
+in `OIDs`, generated, or served next to a subtree. A failing getter returns
+a string beginning with `ERROR` by default. Set `UserErrorMarkPacket` to report
+`genErr`. GETBULK and read-only subtree rows always report getter failures
+as `genErr` with the failing binding's index.
+
+### Migrating from OIDsSyncOnWalkStart
+
+`OIDsSyncOnWalkStart` is deprecated. SNMP has no walk-start signal. Remove
+the flag and call `sub.SyncConfig()` when handlers change. For changing
+read-only rows, call `table.Replace(items)` on updates. To acquire data
+for each request, use `OpenReadView` or a local `OnDynamicSubtree` callback.
+
+For compatibility, the flag still invokes the generator once per nonempty
+read when no custom view is set. The result updates only the read snapshot.
+It leaves `sub.OIDs`, `NextPDU`, SET and notification handlers unchanged.
+If generation fails, reads use the last successful snapshot, including an
+empty one. A successful `SyncConfig` also resets this fallback. With both
+`OpenReadView` and a generator, the flag is ignored and `SyncConfig` logs
+a warning once per sub-agent.
 
 Thanks
 -----

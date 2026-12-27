@@ -102,9 +102,26 @@ func (idx *oidIndex) firstAfter(key string) int {
 	return sort.Search(len(idx.entries), func(i int) bool { return idx.entries[i].key > key })
 }
 
+// The last entry at or before key is the only possible exact match or
+// containing subtree. Overlapping registrations are rejected at publication.
+func (idx *oidIndex) match(key string) *oidEntry {
+	if i := idx.firstAfter(key); i > 0 {
+		entry := &idx.entries[i-1]
+		if entry.key == key || entry.contains(key) {
+			return entry
+		}
+	}
+	return nil
+}
+
+func (entry *oidEntry) contains(key string) bool {
+	return entry.item.isSubtree() && strings.HasPrefix(key, entry.key)
+}
+
+// Only registered names are eligible for SET, Trap and Inform.
 func (idx *oidIndex) exact(key string) *PDUValueControlItem {
-	if i := idx.firstAfter(key) - 1; i >= 0 && idx.entries[i].key == key {
-		return idx.entries[i].item
+	if entry := idx.match(key); entry != nil && entry.key == key {
+		return entry.item
 	}
 	return nil
 }

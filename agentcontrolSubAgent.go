@@ -15,29 +15,40 @@ type SubAgent struct {
 	// the empty SNMPv3 context. With NoSecurity, all requests use the default.
 	CommunityIDs []string
 
-	// OIDs for Read/Write actions
+	// OIDs contains handlers for reads, SET, Trap and Inform. Configure the
+	// list before serving. To update it at runtime, use OIDsGenerator and
+	// call SyncConfig instead of editing the published slice.
 	OIDs []*PDUValueControlItem
 
-	// OIDsGenerator supplies the complete OID list when SyncConfig runs.
-	// A failed refresh leaves the last valid list in service.
+	// OIDsGenerator supplies the entire registry at startup and on each
+	// explicit SyncConfig. With OpenReadView, generated handlers still
+	// serve SET, Trap and Inform. A failed update keeps the previous registry.
 	OIDsGenerator func() ([]*PDUValueControlItem, error)
 
-	// OIDsSyncOnWalkStart refreshes generated OIDs before a nonempty read.
-	// Walks have no explicit start marker, so each GET, GETNEXT and
-	// GETBULK refreshes once. Leave false for application-driven updates.
+	// OIDsSyncOnWalkStart calls OIDsGenerator once per nonempty GET,
+	// GETNEXT or GETBULK for a read-only snapshot. OpenReadView takes
+	// precedence. A read never publishes SET, Trap or Inform handlers.
+	//
+	// Deprecated: SNMP has no walk-start signal. Call SyncConfig when
+	// registrations change or use DynamicTable.Replace for read-only data.
 	OIDsSyncOnWalkStart bool
 
-	// OpenReadView replaces all static OID lookups for a nonempty GET,
-	// GETNEXT or GETBULK after routing. Treat the request as read-only.
-	// The view decides which objects are visible. Each request in a walk
-	// opens its own view. SET and trap handling still use OIDs.
+	// OpenReadView owns every nonempty GET, GETNEXT and GETBULK after
+	// routing. It takes precedence over OIDs and OIDsGenerator, even on
+	// a miss or error. Treat the request as read-only. Each request in
+	// a walk opens its own view. SET, Trap and Inform use the registry.
 	OpenReadView func(*gosnmp.SnmpPacket) ReadView
 
-	refreshLock sync.Mutex
-	oidLock     sync.RWMutex
-	index       *oidIndex
+	oidLock  sync.RWMutex
+	registry *oidIndex
 
-	// UserErrorMarkPacket decides if shll treat user returned error as generr
+	refreshLock        sync.Mutex // serializes generator calls and protects lastRead
+	lastRead           *oidIndex  // fallback for deprecated per-request generation
+	warnIgnoredRefresh sync.Once
+
+	// UserErrorMarkPacket reports handler errors as genErr. By default,
+	// registered GET and GETNEXT handlers return an "ERROR: ..." string.
+	// GETBULK and read-only subtree rows always report failed getters as genErr.
 	UserErrorMarkPacket bool
 
 	Logger ILogger
@@ -59,91 +70,12 @@ type ReadView struct {
 	Close func()
 }
 
-// SyncConfig validates a complete set of handlers before publishing it.
-// Readers continue to use the previous set while a generator runs.
-func (t *SubAgent) SyncConfig() error {
-	_, err := t.refresh()
-	return err
-}
-
-func (t *SubAgent) generateOIDs() (items []*PDUValueControlItem, err error) {
-	defer func() {
-		if v := recover(); v != nil {
-			err = errors.Errorf("generator panicked: %v", v)
-		}
-	}()
-	return t.OIDsGenerator()
-}
-
-// All publishers hold refreshLock. On failure return the last successful
-// index, which may itself be an empty table. Nil means none was published.
-func (t *SubAgent) refresh() (*oidIndex, error) {
-	t.refreshLock.Lock()
-	defer t.refreshLock.Unlock()
-
-	var items []*PDUValueControlItem
-	if t.OIDsGenerator != nil {
-		generated, err := t.generateOIDs()
-		if err != nil {
-			return t.index, errors.Wrap(err, "generate OIDs")
-		}
-		items = generated
-	} else {
-		items = t.OIDs
-	}
-	idx, err := buildOIDIndex(items, t.OIDsGenerator != nil)
-	if err != nil {
-		return t.index, err
-	}
-	oids := make([]*PDUValueControlItem, len(idx.entries))
-	for i, entry := range idx.entries {
-		oids[i] = entry.item
-	}
-
-	t.oidLock.Lock()
-	defer t.oidLock.Unlock()
-	linkSortedOIDs(oids)
-	t.OIDs, t.index = oids, idx
-	return idx, nil
-}
-
-func (t *SubAgent) currentIndex() *oidIndex {
-	t.oidLock.RLock()
-	defer t.oidLock.RUnlock()
-	if t.index == nil {
-		return &oidIndex{}
-	}
-	return t.index
-}
-
 func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	if len(i.Variables) != 0 && isReadRequest(i.PDUType) {
-		if t.OpenReadView != nil {
-			return t.serveReadView(i, t.OpenReadView(i))
-		}
-		var idx *oidIndex
-		if t.OIDsGenerator != nil && t.OIDsSyncOnWalkStart {
-			var err error
-			idx, err = t.refresh()
-			if err != nil && t.Logger != nil {
-				t.Logger.Warnf("Cannot refresh OIDs: %v", err)
-			}
-			if idx == nil {
-				// A view with no resolver reports genErr at the first lookup.
-				return t.serveReadView(i, ReadView{})
-			}
-		} else {
-			idx = t.currentIndex()
-		}
-		if t.OIDsGenerator != nil || idx.hasSubtrees {
-			return t.serveReadView(i, idx.openReadView(i, t.Logger))
-		}
-		return t.serveRead(i, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-			return t.lookupStatic(idx, i, name)
-		})
-	}
 	switch i.PDUType {
 	case gosnmp.GetRequest, gosnmp.GetNextRequest, gosnmp.GetBulkRequest:
+		if len(i.Variables) != 0 {
+			return t.serveRead(i)
+		}
 		ret := copySnmpPacket(i)
 		ret.PDUType, ret.Error, ret.ErrorIndex = gosnmp.GetResponse, gosnmp.NoError, 0
 		if i.PDUType == gosnmp.GetRequest && i.Version == gosnmp.Version3 {
@@ -165,18 +97,48 @@ func isReadRequest(pduType gosnmp.PDUType) bool {
 	return pduType == gosnmp.GetRequest || pduType == gosnmp.GetNextRequest || pduType == gosnmp.GetBulkRequest
 }
 
-// lookup translates the view's result into the exceptions and error statuses
-// allowed for this operation (RFC 1157 §4.1.2–3 and RFC 3416 §4.2.1–3).
-func (view ReadView) lookup(request *gosnmp.SnmpPacket, name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+type readBinding func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)
+
+// serveRead opens one view and binds one operation per request. The built-in
+// reader applies the policy of the matching handler or row. External views
+// own all bindings and have a narrower status contract.
+func (t *SubAgent) serveRead(request *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
+	var view ReadView
+	external := t.OpenReadView != nil
+	if external {
+		view = t.OpenReadView(request)
+	} else if idx := t.readIndex(); idx != nil {
+		reader := idx.reader(request, t)
+		view = reader.view()
+	}
+	if view.Close != nil {
+		defer view.Close()
+	}
+
+	lookup := view.Next
+	if request.PDUType == gosnmp.GetRequest {
+		lookup = view.Get
+	}
+	if lookup == nil {
+		// No callback or no successful load yet. Fail at the first lookup.
+		lookup = func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+			return gosnmp.SnmpPDU{}, gosnmp.GenErr
+		}
+	} else if external {
+		resolve := lookup
+		lookup = func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+			value, status := resolve(name)
+			return viewResult(request, name, value, status)
+		}
+	}
+	return t.readBindings(request, lookup)
+}
+
+// viewResult translates read-only view results into the exceptions and
+// statuses allowed by RFC 1157 §4.1.2–3 and RFC 3416 §4.2.1–3.
+func viewResult(request *gosnmp.SnmpPacket, name string,
+	value gosnmp.SnmpPDU, status gosnmp.SNMPError) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
 	exact := request.PDUType == gosnmp.GetRequest
-	resolve := view.Next
-	if exact {
-		resolve = view.Get
-	}
-	if resolve == nil {
-		return gosnmp.SnmpPDU{}, gosnmp.GenErr
-	}
-	value, status := resolve(name)
 	if status != gosnmp.NoError {
 		if status == gosnmp.TooBig || (request.Version == gosnmp.Version1 && status == gosnmp.NoSuchName) {
 			return gosnmp.SnmpPDU{}, status
@@ -205,16 +167,7 @@ func (view ReadView) lookup(request *gosnmp.SnmpPacket, name string) (gosnmp.Snm
 	return gosnmp.SnmpPDU{Name: name, Type: value.Type}, gosnmp.NoError
 }
 
-func (t *SubAgent) serveReadView(request *gosnmp.SnmpPacket, view ReadView) (*gosnmp.SnmpPacket, error) {
-	if view.Close != nil {
-		defer view.Close()
-	}
-	return t.serveRead(request, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-		return view.lookup(request, name)
-	})
-}
-
-func (t *SubAgent) serveRead(request *gosnmp.SnmpPacket, lookup func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)) (*gosnmp.SnmpPacket, error) {
+func (t *SubAgent) readBindings(request *gosnmp.SnmpPacket, lookup readBinding) (*gosnmp.SnmpPacket, error) {
 	if request.PDUType == gosnmp.GetBulkRequest {
 		return t.serveGetBulkRequest(request, lookup)
 	}
@@ -301,27 +254,6 @@ func (t *SubAgent) getPDUOctetString(Name, str string) gosnmp.SnmpPDU {
 	)
 }
 
-// Keep the legacy error reporting options for static agents. Dynamic views
-// and bulk requests always report a failed getter as an indexed genErr.
-func readValue(item *PDUValueControlItem, markError bool) (pdu gosnmp.SnmpPDU, status gosnmp.SNMPError) {
-	failure := func(err interface{}) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-		if markError {
-			return gosnmp.SnmpPDU{}, gosnmp.GenErr
-		}
-		return gosnmp.SnmpPDU{Name: item.OID, Type: gosnmp.OctetString, Value: fmt.Sprintf("ERROR: %+v", err)}, gosnmp.NoError
-	}
-	defer func() {
-		if err := recover(); err != nil {
-			pdu, status = failure(err)
-		}
-	}()
-	value, err := item.OnGet()
-	if err != nil {
-		return failure(err)
-	}
-	return gosnmp.SnmpPDU{Name: item.OID, Type: item.Type, Value: value}, gosnmp.NoError
-}
-
 func (t *SubAgent) trapForPDUValueControlResult(item *PDUValueControlItem,
 	i *gosnmp.SnmpPacket, varItem gosnmp.SnmpPDU) (pdu gosnmp.SnmpPDU, errret gosnmp.SNMPError) {
 	if checkPermission(item, i) != PermissionAllowanceAllowed {
@@ -360,51 +292,11 @@ func (t *SubAgent) trapForPDUValueControlResult(item *PDUValueControlItem,
 	}, gosnmp.NoError
 }
 
-// Static-only agents retain their existing permission and error policies.
-func (t *SubAgent) lookupStatic(idx *oidIndex, req *gosnmp.SnmpPacket, name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-	key, err := oidKey(name)
-	if err != nil {
-		return gosnmp.SnmpPDU{}, gosnmp.GenErr
-	}
-	if req.PDUType == gosnmp.GetRequest {
-		item := idx.exact(key)
-		if item == nil {
-			if req.Version == gosnmp.Version1 {
-				return gosnmp.SnmpPDU{}, gosnmp.NoSuchName
-			}
-			return idx.miss(name, key, req, nil), gosnmp.NoError
-		}
-		if checkPermission(item, req) != PermissionAllowanceAllowed {
-			return gosnmp.SnmpPDU{}, gosnmp.NoAccess
-		}
-		if item.OnGet == nil {
-			return gosnmp.SnmpPDU{}, gosnmp.ResourceUnavailable
-		}
-		return readValue(item, t.UserErrorMarkPacket)
-	}
-	bulk := req.PDUType == gosnmp.GetBulkRequest
-	for i := idx.firstAfter(key); i < len(idx.entries); i++ {
-		item := idx.entries[i].item
-		if item.NonWalkable || item.OnGet == nil {
-			continue
-		}
-		if checkPermission(item, req) != PermissionAllowanceAllowed {
-			if bulk {
-				continue
-			}
-			return gosnmp.SnmpPDU{}, gosnmp.NoAccess
-		}
-		return readValue(item, bulk || t.UserErrorMarkPacket)
-	}
-	return gosnmp.SnmpPDU{Name: name, Type: gosnmp.EndOfMibView}, gosnmp.NoError
-}
-
 func (t *SubAgent) serveTrap(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
-	idx := t.currentIndex()
+	idx := t.registeredIndex()
 	ret.PDUType = gosnmp.GetResponse
 	ret.Variables = []gosnmp.SnmpPDU{}
-	t.Logger.Debugf("i.Version == %v len(i.Variables) = %v.", i.Version, len(i.Variables))
 	for id, varItem := range i.Variables {
 		key, _ := oidKey(varItem.Name)
 		item := idx.exact(key)
@@ -432,7 +324,7 @@ func (t *SubAgent) serveTrap(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 
 }
 
-func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)) (*gosnmp.SnmpPacket, error) {
+func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next readBinding) (*gosnmp.SnmpPacket, error) {
 	ret := copySnmpPacket(i)
 	ret.PDUType = gosnmp.GetResponse
 	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
@@ -488,7 +380,7 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next func(string) (
 //
 //	will just Return  GetResponse for Fullily SUCCESS
 func (t *SubAgent) serveSetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	idx := t.currentIndex()
+	idx := t.registeredIndex()
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
 	ret.PDUType = gosnmp.GetResponse
 	ret.Variables = []gosnmp.SnmpPDU{}
@@ -546,17 +438,4 @@ func (t *SubAgent) serveSetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 
 	}
 	return &ret, nil
-}
-
-// NextPDU follows the links of the static or generated list that owns item.
-func (t *SubAgent) NextPDU(item *PDUValueControlItem, skip int) *PDUValueControlItem {
-	t.oidLock.RLock()
-	defer t.oidLock.RUnlock()
-	if skip < 0 {
-		return nil
-	}
-	for ; item != nil && skip >= 0; skip-- {
-		item = item.nextPDU
-	}
-	return item
 }
