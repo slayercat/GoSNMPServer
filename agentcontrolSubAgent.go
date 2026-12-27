@@ -3,8 +3,6 @@ package GoSNMPServer
 import (
 	"fmt"
 	"math"
-	"sort"
-	"strings"
 	"sync"
 
 	"github.com/gosnmp/gosnmp"
@@ -35,9 +33,9 @@ type SubAgent struct {
 	// opens its own view. SET and trap handling still use OIDs.
 	OpenReadView func(*gosnmp.SnmpPacket) ReadView
 
-	refreshLock       sync.Mutex
-	oidLock           sync.Mutex
-	instancesByObject map[string][]*PDUValueControlItem
+	refreshLock sync.Mutex
+	oidLock     sync.RWMutex
+	index       *oidIndex
 
 	// UserErrorMarkPacket decides if shll treat user returned error as generr
 	UserErrorMarkPacket bool
@@ -64,54 +62,31 @@ type ReadView struct {
 // SyncConfig validates a complete set of handlers before publishing it.
 // Readers continue to use the previous set while a generator runs.
 func (t *SubAgent) SyncConfig() error {
+	_, err := t.refresh()
+	return err
+}
+
+func (t *SubAgent) refresh() (*oidIndex, error) {
 	t.refreshLock.Lock()
 	defer t.refreshLock.Unlock()
 
-	var oids []*PDUValueControlItem
+	var items []*PDUValueControlItem
 	if t.OIDsGenerator != nil {
 		generated, err := t.OIDsGenerator()
 		if err != nil {
-			return errors.Wrap(err, "generate OIDs")
+			return nil, errors.Wrap(err, "generate OIDs")
 		}
-		// A generator may reuse its slice and descriptors between calls.
-		oids = make([]*PDUValueControlItem, len(generated))
-		for i, item := range generated {
-			if item != nil {
-				clone := *item
-				oids[i] = &clone
-			}
-		}
+		items = generated
 	} else {
-		oids = append([]*PDUValueControlItem(nil), t.OIDs...)
+		items = t.OIDs
 	}
-
-	objects := make(map[string][]*PDUValueControlItem)
-	for _, oid := range oids {
-		if oid == nil {
-			return fmt.Errorf("nil OID entry")
-		}
-		if err := VerifyOid(oid.OID); err != nil {
-			return err
-		}
-		name := strings.TrimPrefix(oid.OID, ".")
-		object := strings.TrimPrefix(oid.ObjectOID, ".")
-		if oid.ObjectOID == "" {
-			if last := strings.LastIndexByte(name, '.'); last > 0 {
-				object = name[:last]
-			}
-		} else if object == "" || !strings.HasPrefix(name, object+".") {
-			return fmt.Errorf("object OID %q must be a prefix of instance %q", oid.ObjectOID, oid.OID)
-		}
-		if object != "" && oid.OnGet != nil {
-			objects[object] = append(objects[object], oid)
-		}
+	idx, err := buildOIDIndex(items, t.OIDsGenerator != nil)
+	if err != nil {
+		return nil, err
 	}
-
-	sort.Sort(byOID(oids))
-	for id := range oids {
-		if id != 0 && oids[id].OID == oids[id-1].OID {
-			return fmt.Errorf("community %v: meet duplicate oid %v", t.CommunityIDs, oids[id].OID)
-		}
+	oids := make([]*PDUValueControlItem, len(idx.entries))
+	for i, entry := range idx.entries {
+		oids[i] = entry.item
 	}
 
 	t.oidLock.Lock()
@@ -123,9 +98,17 @@ func (t *SubAgent) SyncConfig() error {
 			item.nextPDU = oids[i+1]
 		}
 	}
-	t.OIDs = oids
-	t.instancesByObject = objects
-	return nil
+	t.OIDs, t.index = oids, idx
+	return idx, nil
+}
+
+func (t *SubAgent) currentIndex() *oidIndex {
+	t.oidLock.RLock()
+	defer t.oidLock.RUnlock()
+	if t.index == nil {
+		return &oidIndex{}
+	}
+	return t.index
 }
 
 func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
@@ -133,19 +116,31 @@ func (t *SubAgent) Serve(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 		if t.OpenReadView != nil {
 			return t.serveReadView(i, t.OpenReadView(i))
 		}
+		idx := t.currentIndex()
 		if t.OIDsGenerator != nil && t.OIDsSyncOnWalkStart {
-			if err := t.SyncConfig(); err != nil && t.Logger != nil {
+			if refreshed, err := t.refresh(); err == nil {
+				idx = refreshed
+			} else if t.Logger != nil {
 				t.Logger.Warnf("Keeping previous OIDs after refresh failed: %v", err)
 			}
 		}
+		if t.OIDsGenerator != nil {
+			return t.serveReadView(i, idx.openReadView(i))
+		}
+		return t.serveRead(i, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+			return t.lookupStatic(idx, i, name)
+		})
 	}
 	switch i.PDUType {
-	case gosnmp.GetRequest:
-		return t.serveGetRequest(i)
-	case gosnmp.GetNextRequest:
-		return t.serveGetNextRequest(i)
-	case gosnmp.GetBulkRequest:
-		return t.serveGetBulkRequest(i, nil)
+	case gosnmp.GetRequest, gosnmp.GetNextRequest, gosnmp.GetBulkRequest:
+		ret := copySnmpPacket(i)
+		ret.PDUType, ret.Error, ret.ErrorIndex = gosnmp.GetResponse, gosnmp.NoError, 0
+		if i.PDUType == gosnmp.GetRequest && i.Version == gosnmp.Version3 {
+			ret.SecurityParameters, _ = t.master.getUsmSecurityParametersFromUser("")
+			ret.PDUType = gosnmp.Report
+			ret.Variables = []gosnmp.SnmpPDU{t.getPDUHelloVariable()}
+		}
+		return &ret, nil
 	case gosnmp.SetRequest:
 		return t.serveSetRequest(i)
 	case gosnmp.Trap, gosnmp.SNMPv2Trap, gosnmp.InformRequest:
@@ -203,18 +198,21 @@ func (t *SubAgent) serveReadView(request *gosnmp.SnmpPacket, view ReadView) (*go
 	if view.Close != nil {
 		defer view.Close()
 	}
-	if request.PDUType == gosnmp.GetBulkRequest {
-		return t.serveGetBulkRequest(request, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-			return view.lookup(request, name)
-		})
-	}
+	return t.serveRead(request, func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+		return view.lookup(request, name)
+	})
+}
 
+func (t *SubAgent) serveRead(request *gosnmp.SnmpPacket, lookup func(string) (gosnmp.SnmpPDU, gosnmp.SNMPError)) (*gosnmp.SnmpPacket, error) {
+	if request.PDUType == gosnmp.GetBulkRequest {
+		return t.serveGetBulkRequest(request, lookup)
+	}
 	reply := copySnmpPacket(request)
 	reply.PDUType = gosnmp.GetResponse
 	reply.Error, reply.ErrorIndex = gosnmp.NoError, 0
 	reply.Variables = make([]gosnmp.SnmpPDU, 0, len(request.Variables))
 	for index, binding := range request.Variables {
-		value, status := view.lookup(request, binding.Name)
+		value, status := lookup(binding.Name)
 		if status != gosnmp.NoError {
 			t.setReadError(&reply, request, status, index)
 			break
@@ -243,7 +241,7 @@ func (t *SubAgent) setReadError(reply, request *gosnmp.SnmpPacket, status gosnmp
 	reply.Variables = request.Variables
 }
 
-func (t *SubAgent) checkPermission(whichPDU *PDUValueControlItem, request *gosnmp.SnmpPacket) PermissionAllowance {
+func checkPermission(whichPDU *PDUValueControlItem, request *gosnmp.SnmpPacket) PermissionAllowance {
 	if whichPDU.OnCheckPermission == nil {
 		return PermissionAllowanceAllowed
 	}
@@ -265,14 +263,6 @@ func (t *SubAgent) getPDUHelloVariable() gosnmp.SnmpPDU {
 		"1.3.6.1.6.3.15.1.1.4.0",
 		gosnmp.Counter32,
 		uint32(0),
-	)
-}
-
-func (t *SubAgent) getPDUEndOfMibView(Name string) gosnmp.SnmpPDU {
-	return t.getPDU(
-		Name,
-		gosnmp.EndOfMibView,
-		nil,
 	)
 }
 
@@ -300,43 +290,30 @@ func (t *SubAgent) getPDUOctetString(Name, str string) gosnmp.SnmpPDU {
 	)
 }
 
-func (t *SubAgent) getForPDUValueControlResult(item *PDUValueControlItem,
-	i *gosnmp.SnmpPacket) (pdu gosnmp.SnmpPDU, errret gosnmp.SNMPError) {
-	if t.checkPermission(item, i) != PermissionAllowanceAllowed {
-		return t.getPDUNil(item.OID), gosnmp.NoAccess
-	}
-	if item.OnGet == nil {
-		return t.getPDUNil(item.OID), gosnmp.ResourceUnavailable
+// Keep the legacy error reporting options for static agents. Dynamic views
+// and bulk requests always report a failed getter as an indexed genErr.
+func readValue(item *PDUValueControlItem, markError bool) (pdu gosnmp.SnmpPDU, status gosnmp.SNMPError) {
+	failure := func(err interface{}) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+		if markError {
+			return gosnmp.SnmpPDU{}, gosnmp.GenErr
+		}
+		return gosnmp.SnmpPDU{Name: item.OID, Type: gosnmp.OctetString, Value: fmt.Sprintf("ERROR: %+v", err)}, gosnmp.NoError
 	}
 	defer func() {
-		// panic in onset
 		if err := recover(); err != nil {
-			pdu = t.getPDUOctetString(item.OID, fmt.Sprintf("ERROR: %+v", err))
-			if t.UserErrorMarkPacket || i.PDUType == gosnmp.GetBulkRequest {
-				errret = gosnmp.GenErr
-			}
-			return
+			pdu, status = failure(err)
 		}
 	}()
-	valtoRet, err := item.OnGet()
+	value, err := item.OnGet()
 	if err != nil {
-		if t.UserErrorMarkPacket || i.PDUType == gosnmp.GetBulkRequest {
-			errret = gosnmp.GenErr
-		} else {
-			errret = gosnmp.NoError
-		}
-		return t.getPDUOctetString(item.OID, fmt.Sprintf("ERROR: %+v", err)), errret
+		return failure(err)
 	}
-	return gosnmp.SnmpPDU{
-		Name:  item.OID,
-		Type:  item.Type,
-		Value: valtoRet,
-	}, gosnmp.NoError
+	return gosnmp.SnmpPDU{Name: item.OID, Type: item.Type, Value: value}, gosnmp.NoError
 }
 
 func (t *SubAgent) trapForPDUValueControlResult(item *PDUValueControlItem,
 	i *gosnmp.SnmpPacket, varItem gosnmp.SnmpPDU) (pdu gosnmp.SnmpPDU, errret gosnmp.SNMPError) {
-	if t.checkPermission(item, i) != PermissionAllowanceAllowed {
+	if checkPermission(item, i) != PermissionAllowanceAllowed {
 		return t.getPDUNil(item.OID), gosnmp.NoAccess
 	}
 	if item.OnTrap == nil {
@@ -372,79 +349,55 @@ func (t *SubAgent) trapForPDUValueControlResult(item *PDUValueControlItem,
 	}, gosnmp.NoError
 }
 
-// RFC 3416 §4.2.1 distinguishes a missing instance from an unknown object
-// using the objects visible to the request. Never invoke a getter on a miss.
-func (t *SubAgent) getException(name string, request *gosnmp.SnmpPacket) gosnmp.SnmpPDU {
-	// SyncConfig replaces the whole index. Run permission callbacks unlocked.
-	t.oidLock.Lock()
-	objects := t.instancesByObject
-	t.oidLock.Unlock()
-
-	prefix := strings.TrimPrefix(name, ".")
-	for {
-		for _, item := range objects[prefix] {
-			if t.checkPermission(item, request) == PermissionAllowanceAllowed {
-				return t.getPDUNoSuchInstance(name)
+// Static-only agents retain their existing permission and error policies.
+func (t *SubAgent) lookupStatic(idx *oidIndex, req *gosnmp.SnmpPacket, name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
+	key, err := oidKey(name)
+	if err != nil {
+		return gosnmp.SnmpPDU{}, gosnmp.GenErr
+	}
+	if req.PDUType == gosnmp.GetRequest {
+		item := idx.exact(key)
+		if item == nil {
+			if req.Version == gosnmp.Version1 {
+				return gosnmp.SnmpPDU{}, gosnmp.NoSuchName
 			}
+			return idx.miss(name, key, req), gosnmp.NoError
 		}
-		last := strings.LastIndexByte(prefix, '.')
-		if last < 0 {
-			break
+		if checkPermission(item, req) != PermissionAllowanceAllowed {
+			return gosnmp.SnmpPDU{}, gosnmp.NoAccess
 		}
-		prefix = prefix[:last]
+		if item.OnGet == nil {
+			return gosnmp.SnmpPDU{}, gosnmp.ResourceUnavailable
+		}
+		return readValue(item, t.UserErrorMarkPacket)
 	}
-	return t.getPDU(name, gosnmp.NoSuchObject, nil)
-}
-
-func (t *SubAgent) serveGetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
-	ret.PDUType = gosnmp.GetResponse
-	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
-	ret.Variables = []gosnmp.SnmpPDU{}
-	t.Logger.Debugf("i.Version == %v len(i.Variables) = %v.", i.Version, len(i.Variables))
-	if i.Version == gosnmp.Version3 && len(i.Variables) == 0 {
-		// SNMP V3 hello packet
-		mb, _ := t.master.getUsmSecurityParametersFromUser("")
-		ret.SecurityParameters = mb
-		ret.PDUType = gosnmp.Report
-		ret.Variables = append(ret.Variables, t.getPDUHelloVariable())
-		return &ret, nil
-	}
-	for id, varItem := range i.Variables {
-		item, before := t.getForPDUValueControl(varItem.Name)
-		var value gosnmp.SnmpPDU
-		if item == nil || before {
-			if i.Version == gosnmp.Version1 {
-				ret.Error = gosnmp.NoSuchName
-			} else {
-				value = t.getException(varItem.Name, i)
+	bulk := req.PDUType == gosnmp.GetBulkRequest
+	for i := idx.firstAfter(key); i < len(idx.entries); i++ {
+		item := idx.entries[i].item
+		if item.NonWalkable || item.OnGet == nil {
+			continue
+		}
+		if checkPermission(item, req) != PermissionAllowanceAllowed {
+			if bulk {
+				continue
 			}
-		} else {
-			value, ret.Error = t.getForPDUValueControlResult(item, i)
+			return gosnmp.SnmpPDU{}, gosnmp.NoAccess
 		}
-		if ret.Error != gosnmp.NoError {
-			t.setReadError(&ret, i, ret.Error, id)
-			return &ret, nil
-		}
-		ret.Variables = append(ret.Variables, value)
+		return readValue(item, bulk || t.UserErrorMarkPacket)
 	}
-
-	return &ret, nil
-
+	return gosnmp.SnmpPDU{Name: name, Type: gosnmp.EndOfMibView}, gosnmp.NoError
 }
 
 func (t *SubAgent) serveTrap(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
-	t.Logger.Debugf("before copy: %v...After copy:%v",
-		i.SecurityParameters.(*gosnmp.UsmSecurityParameters),
-		ret.SecurityParameters.(*gosnmp.UsmSecurityParameters))
-
+	idx := t.currentIndex()
 	ret.PDUType = gosnmp.GetResponse
 	ret.Variables = []gosnmp.SnmpPDU{}
 	t.Logger.Debugf("i.Version == %v len(i.Variables) = %v.", i.Version, len(i.Variables))
 	for id, varItem := range i.Variables {
-		item, before := t.getForPDUValueControl(varItem.Name)
-		if item == nil || before {
+		key, _ := oidKey(varItem.Name)
+		item := idx.exact(key)
+		if item == nil {
 			if ret.Error == gosnmp.NoError {
 				ret.Error = gosnmp.NoSuchName
 				ret.ErrorIndex = uint8(id)
@@ -474,22 +427,6 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next func(string) (
 	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
 	ret.Variables = []gosnmp.SnmpPDU{}
 	remaining := t.master.readResponseLimit(i)
-	if next == nil {
-		next = func(name string) (gosnmp.SnmpPDU, gosnmp.SNMPError) {
-			for item := t.getNextWalkable(name); item != nil; item = t.getNextWalkable(item.OID) {
-				value, status := t.getForPDUValueControlResult(item, i)
-				switch status {
-				case gosnmp.NoAccess:
-					continue // Look for the next OID accessible to this request.
-				case gosnmp.NoError:
-					return value, gosnmp.NoError
-				default:
-					return gosnmp.SnmpPDU{}, gosnmp.GenErr
-				}
-			}
-			return t.getPDUEndOfMibView(name), gosnmp.NoError
-		}
-	}
 	appendNext := func(name string, index int) bool {
 		v, status := next(name)
 		if status != gosnmp.NoError {
@@ -536,44 +473,18 @@ func (t *SubAgent) serveGetBulkRequest(i *gosnmp.SnmpPacket, next func(string) (
 	return &ret, nil
 }
 
-func (t *SubAgent) serveGetNextRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
-	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
-
-	ret.PDUType = gosnmp.GetResponse
-	ret.Error, ret.ErrorIndex = gosnmp.NoError, 0
-	ret.Variables = []gosnmp.SnmpPDU{}
-	// RFC 3416 §4.2.2: every varbind is answered independently, with the
-	// first walkable OID that follows its own name.
-	for index, v := range i.Variables {
-		queryForOid := v.Name
-		item := t.getNextWalkable(queryForOid)
-		t.Logger.Debugf("serveGetNextRequest of %v. item=%v ", queryForOid, item)
-		if item == nil {
-			ret.Variables = append(ret.Variables, t.getPDUEndOfMibView(queryForOid))
-			continue
-		}
-		ctl, snmperr := t.getForPDUValueControlResult(item, i)
-		if snmperr != gosnmp.NoError {
-			t.setReadError(&ret, i, snmperr, index)
-			return &ret, nil
-		}
-		t.Logger.Debugf("getnext: append oid=%v. result=%v err=%v", item.OID, ctl, snmperr)
-		ret.Variables = append(ret.Variables, ctl)
-	}
-
-	return &ret, nil
-}
-
 // serveSetRequest for SetReqeust.
 //
 //	will just Return  GetResponse for Fullily SUCCESS
 func (t *SubAgent) serveSetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, error) {
+	idx := t.currentIndex()
 	var ret gosnmp.SnmpPacket = copySnmpPacket(i)
 	ret.PDUType = gosnmp.GetResponse
 	ret.Variables = []gosnmp.SnmpPDU{}
 	for id, varItem := range i.Variables {
-		item, before := t.getForPDUValueControl(varItem.Name)
-		if item == nil || before {
+		key, _ := oidKey(varItem.Name)
+		item := idx.exact(key)
+		if item == nil {
 			if ret.Error == gosnmp.NoError {
 				ret.Error = gosnmp.NoSuchName
 				ret.ErrorIndex = uint8(id)
@@ -581,7 +492,7 @@ func (t *SubAgent) serveSetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 			ret.Variables = append(ret.Variables, t.getPDUNoSuchInstance(varItem.Name))
 			continue
 		}
-		if t.checkPermission(item, i) != PermissionAllowanceAllowed {
+		if checkPermission(item, i) != PermissionAllowanceAllowed {
 			if ret.Error == gosnmp.NoError {
 				ret.Error = gosnmp.NoAccess
 				ret.ErrorIndex = uint8(id)
@@ -626,71 +537,15 @@ func (t *SubAgent) serveSetRequest(i *gosnmp.SnmpPacket) (*gosnmp.SnmpPacket, er
 	return &ret, nil
 }
 
-// getForPDUValueControl this function used to lookup the handler for the oid, bool on the end is to indicate if the
-// given oid came before the registered oids. For example if you did an snmpwalk and gave a '1' (IE: show me everything)
-// this function would return the lowest oid value and true.
-func (t *SubAgent) getForPDUValueControl(oid string) (*PDUValueControlItem, bool) {
-
-	t.oidLock.Lock()
-	defer t.oidLock.Unlock()
-
-	toQuery := oidToByteString(oid)
-	i := sort.Search(len(t.OIDs), func(i int) bool {
-		thisOid := oidToByteString(t.OIDs[i].OID)
-		compareResult := compareByteString(thisOid, toQuery)
-		// thisOid >= toQuery
-		return compareResult == ByteStringCompareResultGreaterThen || compareResult == ByteStringCompareResultEqual
-	})
-
-	if i < len(t.OIDs) {
-		// t.OIDs[i].OID == toQuery
-		compareResult := compareByteString(oidToByteString(t.OIDs[i].OID), toQuery)
-		switch compareResult {
-		case ByteStringCompareResultEqual:
-			return t.OIDs[i], false
-		case ByteStringCompareResultGreaterThen:
-			return t.OIDs[i], true
-		}
-	}
-
-	first := i == 0
-	if first && len(t.OIDs) > 0 {
-		return t.OIDs[0], true
-	}
-	return nil, false
-}
-
-// getNextWalkable returns the first walkable item whose OID follows oid, as a
-// GETNEXT answers it, or nil when there is none (endOfMibView).
-func (t *SubAgent) getNextWalkable(oid string) *PDUValueControlItem {
-	item, before := t.getForPDUValueControl(oid)
-	if item != nil && !before {
-		item = t.NextPDU(item, 0)
-	}
-	for item != nil && (item.NonWalkable || item.OnGet == nil) {
-		t.Logger.Debugf("getnext: oid=%v. skip for non walkable", item.OID)
-		item = t.NextPDU(item, 0)
-	}
-	return item
-}
-
+// NextPDU follows the links of the static or generated list that owns item.
 func (t *SubAgent) NextPDU(item *PDUValueControlItem, skip int) *PDUValueControlItem {
-	t.oidLock.Lock()
-	defer t.oidLock.Unlock()
-
-	return t.nextPDU(item, skip)
-}
-
-func (t *SubAgent) nextPDU(item *PDUValueControlItem, skip int) *PDUValueControlItem {
-	if item == nil || item.nextPDU == nil {
+	t.oidLock.RLock()
+	defer t.oidLock.RUnlock()
+	if skip < 0 {
 		return nil
 	}
-
-	if skip == 0 {
-		return item.nextPDU
+	for ; item != nil && skip >= 0; skip-- {
+		item = item.nextPDU
 	}
-
-	skip--
-	return t.nextPDU(item.nextPDU, skip)
-
+	return item
 }

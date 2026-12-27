@@ -62,19 +62,20 @@ Append `GoSNMPServer.PDUValueControlItem` to your SubAgent OIDS:
 
 # Dynamic MIBs
 
-Set SubAgent.OpenReadView to take one snapshot for each nonempty GET, GETNEXT or
-GETBULK. A walk may issue several requests. In this example the application
-provides table.SnapshotFor and filters the snapshot for the caller.
+Use DynamicTable to publish successive snapshots of a read-only MIB.
+Each nonempty GET, GETNEXT or GETBULK pins one snapshot. A walk may issue
+several requests, so keep row IDs stable across updates.
 
-	sub.OpenReadView = func(req *gosnmp.SnmpPacket) GoSNMPServer.ReadView {
-		snapshot := table.SnapshotFor(req)
-		return GoSNMPServer.ReadView{
-			Get:   snapshot.Get,
-			Next:  snapshot.Next,
-			Close: snapshot.Close,
-		}
-	}
+	table := GoSNMPServer.NewDynamicTable()
+	sub.OpenReadView = table.OpenReadView
+	err := table.Replace(items)
 
+Replace copies the descriptors and validates the new index before publishing.
+Getters run when a binding is read. Capture immutable values in each getter
+when a request needs a consistent set of values as well as stable OIDs.
+The examples/dynamic-connections program demonstrates insertions and removals.
+
+For a custom backend, set SubAgent.OpenReadView to your own function.
 The view handles all reads for the sub-agent, including any static OIDs you
 want to expose. Get looks up an exact name. Next returns the first visible
 successor in numeric OID order. Return gosnmp.NoError with NoSuchObject or

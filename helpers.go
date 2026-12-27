@@ -80,37 +80,12 @@ func oidToByteString(oid string) ByteString {
 
 // IsValidObjectIdentifier will check an oid string is valid oid
 // Deprecated: instead use VerifyOid.
-func IsValidObjectIdentifier(oid string) (result bool) {
-	defer func() {
-		if err := recover(); err != nil {
-			result = false
-			return
-		}
-	}()
-	if len(oid) == 0 {
-		return false
-	}
-	oidToByteString(oid)
-	return true
+func IsValidObjectIdentifier(oid string) bool {
+	return VerifyOid(oid) == nil
 }
 
-// VerifyOid will check an oid string is valid oid,
-// each number should be positive uint32.
+// VerifyOid checks that each OID arc is a decimal uint32.
 func VerifyOid(oid string) error {
-	xi := strings.Split(oid, ".")
-	for id, each := range xi {
-		if each == "" {
-			if id == 0 {
-				continue
-			}
-			return errors.New("oidToByteString not valid int,but it is empty " + oid)
-		}
-		i, err := strconv.ParseUint(each, 10, 32)
-		if err != nil {
-			return errors.New("oidToByteString not valid int. value=" + each)
-		} else if i < 0 {
-			return errors.New("oidToByteString not valid int. value=" + each + " should be positive")
-		}
-	}
-	return nil
+	_, err := oidKey(oid)
+	return err
 }
